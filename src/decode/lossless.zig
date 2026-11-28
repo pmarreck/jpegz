@@ -51,6 +51,7 @@ pub const validate = @import("lossless_validate.zig").validate;
 const OutOfRange = @import("lossless_recon.zig").OutOfRange;
 const SectionWatch = @import("section_watch.zig").SectionWatch;
 const table_repair = @import("table_repair.zig");
+const restart_resync = @import("restart_resync.zig");
 
 /// Optional findings sink + future knobs. Mirrors the pattern in
 /// `baseline.zig`. Emit sites in lossless are the pre-SOS marker
@@ -402,8 +403,10 @@ fn decodeScan(
                 // Validate before discarding padding. A copy preserves the
                 // existing cursor when opt-in recovery needs to resynchronize.
                 var boundary = br;
+                var zero_padding = false;
                 if (boundary.finishHuffmanSegment()) |_| {} else |err| if (err == error.PaddingZeroBits) {
                     // A known encoder defect (finding 63): WARN and continue.
+                    zero_padding = true;
                     if (options.findings_sink) |sink| try sink.emitZeroPadding(entropy_start + boundary.padByteOffset(), boundary.padBitCount());
                 } else {
                     if (err == error.PaddingNotOnes) {
@@ -415,10 +418,8 @@ fn decodeScan(
                     };
                 }
                 // Data left before the expected RST belongs to this interval,
-                // so a tolerant decode moves to that marker, as libjpeg does.
-                // Any other next marker means the RST itself is missing, and
-                // decoding goes on from here.
-                if (options.lenient) if (br.peekMarker()) |m| if (m.byte == rst.expected_rst) br.abandonToMarker();
+                // even after pad bits the check accepted (restart_resync.zig).
+                if (options.lenient) try restart_resync.toExpectedRst(&br, entropy_start, rst.expected_rst, zero_padding, options.findings_sink);
                 br.seekToMarker();
                 if (!br.marker_seen) {
                     if (options.lenient) {

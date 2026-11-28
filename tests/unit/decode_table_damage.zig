@@ -264,3 +264,38 @@ test "a lossless restart marker that is really missing: decoding goes on from th
     }
     try std.testing.expectEqual(@as(usize, 1), missing);
 }
+
+test "data a damaged table leaves before an RST does not shift the restart count" {
+    // A symbol becomes a shorter category, so intervals end with data left
+    // before their RST, behind pad bits that are mixed, all 1 or all 0. The
+    // decoder must move to each expected RST instead of decoding the next
+    // interval from those bits, which made it report RSTs the file has in
+    // order as missing or out of sequence (restart_resync.zig).
+    const allocator = std.testing.allocator;
+    const Case = struct { data: []const u8, tcth: u8, from: u8, to: u8, zero_padded: bool };
+    for ([_]Case{
+        .{ .data = @embedFile("fixtures/baseline_128x128_dri4.jpg"), .tcth = 0x00, .from = 0x03, .to = 0x02, .zero_padded = false },
+        .{ .data = @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"), .tcth = 0x10, .from = 0x21, .to = 0x12, .zero_padded = true },
+        .{ .data = @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"), .tcth = 0x10, .from = 0x11, .to = 0x01, .zero_padded = false },
+    }, 0..) |c, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        const e = entry(c.data, c.tcth, c.from, 1);
+        const data = try dupeWith(allocator, c.data, e.at, c.to);
+        defer allocator.free(data);
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        try decodeFindings(allocator, data, &sink);
+        try expectNoMarkerFindings(sink.items());
+        // Whole bytes after zero padding are FAIL 8 at the first, and they
+        // run exactly to an RST.
+        var after_zero: usize = 0;
+        for (sink.items()) |f| if (f.code == .extraneous_bytes_before_marker and std.mem.indexOf(u8, f.detail.?, "after zero padding") != null) {
+            after_zero += 1;
+            const n = try std.fmt.parseInt(usize, f.detail.?[0..std.mem.indexOfScalar(u8, f.detail.?, ' ').?], 10);
+            const at: usize = @intCast(f.offset.?);
+            try std.testing.expect(f.offset_is_exact);
+            try std.testing.expect(data[at + n] == 0xff and data[at + n + 1] >= 0xd0 and data[at + n + 1] <= 0xd7);
+        };
+        try std.testing.expectEqual(c.zero_padded, after_zero > 0);
+    }
+}

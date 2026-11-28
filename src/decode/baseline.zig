@@ -31,6 +31,7 @@ const Allocator = std.mem.Allocator;
 const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
 const bitstream = @import("bitstream.zig");
+const restart_resync = @import("restart_resync.zig");
 const huffman = @import("huffman.zig");
 const idct = @import("idct.zig");
 const color = @import("color.zig");
@@ -150,6 +151,9 @@ pub fn handleRstResync(
         if (err == error.InvalidEntropyBoundary) if (boundary.trailingBytesAfterPadding()) |trailing| {
             br.byte_pos = trailing.marker_at;
         };
+        // Data left before the expected RST belongs to this interval
+        // (restart_resync.zig).
+        if (options.lenient) try restart_resync.toExpectedRst(br, base, expected_rst.*, err == error.PaddingZeroBits, options.findings_sink);
     }
     // Force the reader to look ahead for the marker — the bit
     // buffer may still hold padding bits that haven't triggered a

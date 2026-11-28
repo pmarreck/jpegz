@@ -19,6 +19,7 @@ const DecodeOptions = @import("progressive.zig").DecodeOptions;
 const decodeProgressiveBlock = @import("progressive_block.zig").decodeProgressiveBlock;
 const SectionWatch = @import("section_watch.zig").SectionWatch;
 const table_repair = @import("table_repair.zig");
+const restart_resync = @import("restart_resync.zig");
 
 /// T.81 §F.2.1.3.2: at every restart-interval boundary, the entropy
 /// stream is realigned: bit buffer flushed to the next byte boundary,
@@ -35,10 +36,12 @@ fn handleRestart(
     recovery: *ScanRecovery,
 ) Error!void {
     const options = recovery.options;
+    var zero_padding = false;
     if (!recovery.truncated) {
         var boundary = br.*;
         // All-zero pad bits are a known encoder defect (finding 63): WARN, continue.
         const finished = boundary.finishHuffmanSegment();
+        zero_padding = if (finished) |_| false else |err| err == error.PaddingZeroBits;
         const complete = if (finished) |_| eob_run.* == 0 else |err| zero: {
             if (err == error.PaddingNotOnes) {
                 if (options.findings_sink) |sink| try sink.emitExact(.fail, .entropy_padding_not_ones, base + boundary.padByteOffset(), "mixed Huffman pad bits before restart marker (T.81 F.1.2.3)");
@@ -74,6 +77,9 @@ fn handleRestart(
             };
         }
     }
+    // Data left before the expected RST belongs to this interval, even after
+    // pad bits the check accepted (restart_resync.zig).
+    if (options.lenient) try restart_resync.toExpectedRst(br, base, expected_rst.*, zero_padding, options.findings_sink);
     br.seekToMarker();
 
     if (!br.marker_seen) {
