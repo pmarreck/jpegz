@@ -6,8 +6,11 @@ Completed history: [plan log](docs/PLAN_LOG.md).
 ## Priority: decode robustness on damaged input
 
 - [x] Split src/decode/baseline.zig (1,127 code lines) into five modules, behavior-neutrally (done 2026-11-28 06:25 EST; commit 55162e7).
-- [ ] Extend validation past invalid scan headers to multi-scan sequential Huffman frames, the only non-progressive path with more than one scan: skip listed scans in decodeImpl and decodeScanT, count their components as coded, stand the coverage checks down when those are unknown; tell validate (context: docs/plan_context/damaged-input-parity-2026-11-27.md).
-- [ ] Awaiting validate: a dedicated finding code for "scan not judged" instead of INFO unknown_marker (asked 2026-11-28 in the eb03fb8 note); adopt whatever validate assigns.
+- [ ] Use validate's code 76 scan_not_judged (INFO, exact at the SOS marker) instead of INFO unknown_marker, with a detail naming the reason: refines what a skipped scan sets, names a table no DHT defines after the first 69, or follows a skipped scan whose SOS length is not 6+2*Ns (validate ruling 2026-11-28).
+- [ ] OWNER (2026-11-28, "yes to this"): tolerant decoding (lenient = true) also skips a scan whose header it cannot use and keeps decoding, in progressive Huffman, progressive arithmetic and multi-scan sequential frames, with dependent refinements skipped; with a findings sink, each skipped scan gets the typed FAIL and exact offset the validator gives the same fault, each dependent skip INFO 76; strict decoding stays strict.
+- [ ] Emit validate's code 77 adobe_color_transform_undefined: WARN exact at an Adobe APP14 ColorTransform byte outside 0..2, with the value and component count in the detail (validate ruling 2026-11-28).
+- [x] Extend validation past invalid scan headers to multi-scan sequential Huffman frames: listed scans skipped in decodeImpl and walkToNextScan, coverage checks stand down after a skip, single-scan frames still block (done 2026-11-28 10:03 EST; commit 1cf69af).
+- [x] Did validate assign codes for "scan not judged" and an undefined Adobe ColorTransform? Answer: yes, 76 scan_not_judged (INFO) and 77 adobe_color_transform_undefined (WARN), both exact (validate note 2026-11-28 09:30; done 2026-11-28 10:03 EST).
 - [x] Validation records an invalid progressive scan header and decodes past it: the walker FAIL is non-blocking, the decoder skips that scan and the refinements that depend on it (INFO "not judged"), and everything else is judged; DHT Tc/Th range became exact FAIL 51 and history stops after an SOS length mismatch; validate told (done 2026-11-28 05:56 EST; commits 925aa1a, eb03fb8, 58822f1).
 - [x] Remove the unreachable IDCT overflow flag and its emissions; plain checked i64 arithmetic with a worst-case bound test; no finding changes; about 4x faster IDCT (done 2026-11-28 06:58 EST; commit 9f73b31).
 - [ ] Split build.zig (787 code lines, one 1,100-line build function) into coherent modules so it can be changed under the line gate.
@@ -16,10 +19,8 @@ Completed history: [plan log](docs/PLAN_LOG.md).
 - [x] OWNER: for valid files whose IDCT input is far out of range, should jpegz output exact math plus a clamp, emulate libjpeg-turbo's LP64 C path, or leave it as is? Answer: exact math plus a clamp. "We need to do the most correct thing. We don't copy faulty oracle behavior." (done 2026-11-28 00:21 EST).
 
 - [x] Explain the remaining pixel differences from libjpeg-turbo on damaged input: 1,652 of 1,689 comparable files match; the other 34 are the intended IDCT clamp; fixed an undetected refinement run past Se, narrow-chroma upsampling and undefined Adobe ColorTransform bytes along the way (context: docs/plan_context/damaged-input-parity-2026-11-27.md; done 2026-11-28 09:20 EST; commits 3b06625, 338ef0c, 61710c8).
-- [ ] Awaiting validate: whether an undefined Adobe ColorTransform byte (3..255) gets a finding, and which code and severity (asked 2026-11-28 in the 61710c8 note).
+
 - [x] Did validate confirm the two code extensions in c86fe21 (bad_marker_length on every T.81 SOS path; lossless_pointtransform_invalid for Pt >= P)? Answer: yes, both as implemented: existing codes, FAIL, exact offsets (done 2026-11-26 18:17 EST; commit c86fe21).
-- [x] 12-bit progressive dequantization panic fixed, and 12-bit IDCT range limiting matches libjpeg-turbo's masked table (done 2026-11-26 15:33 EST; commit fa289eb).
-- [x] Validate's allocation-failure segfault: no double free or leak at any refused allocation, swept over 21 fixtures (done 2026-11-26 17:00 EST; commit 1a01bd7).
 - [x] Decode-path bounds: SOS and SOF fields are checked before indexing, with a single-byte totality test over every decoder family; 15,425 damaged files, 0 crashes (done 2026-11-26 18:16 EST; commit c86fe21).
 
 ## Priority: dependency freshness
