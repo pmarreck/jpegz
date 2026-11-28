@@ -158,12 +158,19 @@ pub fn validate(allocator: Allocator, data: []const u8) Allocator.Error!Validati
         } else if (marker_byte == Marker.SOS) {
             const fails_before = walk.failCount(&w.report);
             try sos.onSos(&w, seg);
-            // A progressive scan with an invalid header is skipped by the
-            // codec check, which still judges the scans around it.
+            // A progressive or sequential Huffman scan with an invalid
+            // header is skipped by the codec check, which still judges the
+            // scans around it. (Lossless validation and the SOF9 decoder
+            // take one scan only, so skipping gains nothing there.)
             const scan_fails = walk.failCount(&w.report) - fails_before;
-            if (scan_fails > 0 and (w.report.variant == .progressive_huffman or w.report.variant == .progressive_arithmetic)) {
+            const skippable = switch (w.report.variant) {
+                .progressive_huffman, .progressive_arithmetic, .baseline_huffman, .extended_huffman => true,
+                else => false,
+            };
+            if (scan_fails > 0 and skippable) {
                 try w.skip_scans.append(allocator, marker_offset);
                 w.nonblocking_fails += scan_fails;
+                w.skip_fails += scan_fails;
             }
             // Entropy-coded data follows. Skip until we hit a non-RST,
             // non-padding marker (likely EOI, but could be another SOS

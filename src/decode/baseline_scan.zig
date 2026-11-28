@@ -56,6 +56,8 @@ pub fn decodeScanT(
     options: DecodeOptions,
     app14_color_transform: cmyk_mod.ColorTransform,
     saw_jfif: bool,
+    /// Validation skipped a listed scan before `first_scan`.
+    skipped_first: bool,
 ) Error!types.Image {
     const Sample = if (P <= 8) u8 else u16;
     const channels: u8 = frame.num_components;
@@ -149,7 +151,8 @@ pub fn decodeScanT(
     // ── Phase 1: serial entropy decode → coefficient buffer, per scan ────
     // A non-interleaved scan codes only the component's image-extent blocks,
     // so the MCU-padding blocks it skips must read as zero.
-    if (first_scan.count != channels) {
+    // A skipped scan's components are never coded either.
+    if (first_scan.count != channels or skipped_first) {
         for (coef_buf[0..channels]) |buf| @memset(buf, 0);
     }
     const grid: CoefGrid = .{
@@ -164,6 +167,7 @@ pub fn decodeScanT(
     var scan = first_scan;
     var scan_start = entropy_start;
     var coded: [4]bool = .{ false, false, false, false };
+    var skipped = skipped_first;
     while (true) {
         for (scan.comp[0..scan.count], scan.cs_pos[0..scan.count]) |ci, cs_pos| {
             if (coded[ci]) {
@@ -181,8 +185,9 @@ pub fn decodeScanT(
 			break;
 		}
         scan_start += end.consumed;
-        scan = try walkToNextScan(data, &scan_start, frame, tables.quant, tables.dc, tables.ac,
-            tables.restart_interval, options);
+        // Null: the frame ended after a skipped scan, so coverage is not judged.
+        scan = (try walkToNextScan(data, &scan_start, frame, tables.quant, tables.dc, tables.ac,
+            tables.restart_interval, options, &skipped)) orelse break;
     }
 
     // Pool machinery is hoisted to function scope so `pool_ptr` survives to the

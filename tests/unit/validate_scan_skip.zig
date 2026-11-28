@@ -144,3 +144,73 @@ test "a progressive SOS length other than 6 + 2*Ns leaves later history and AC r
         try expectNotJudged(report, at[0..c.unjudged.len]);
     }
 }
+
+test "an invalid sequential scan header is recorded, the scan skipped, and the rest of the frame judged" {
+    // A sequential scan has no history: skipping one leaves only its own
+    // components undecoded. Coverage ("every component coded once") is not
+    // judged after a skip, since it would rest on the skipped header.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/seq_16x16_3scan.jpg"); // Y, Cb, Cr scans
+    var sos: [16]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 3), sosOffsets(fixture, &sos));
+    const Case = struct { bad: usize, pin: usize, pin_xor: u8, pin_at: usize };
+    for ([_]Case{
+        // The Cb scan names DC and AC table 5; damage in the Cr scan after it.
+        .{ .bad = 1, .pin = 671, .pin_xor = 0x10, .pin_at = 672 },
+        // The first scan is the invalid one; damage in the Cb scan.
+        .{ .bad = 0, .pin = 660, .pin_xor = 0x01, .pin_at = 660 },
+    }) |c| {
+        errdefer std.debug.print("invalid scan {d}\n", .{c.bad});
+        const tdta = sos[c.bad] + 6;
+        const bad_header = try allocator.dupe(u8, fixture);
+        defer allocator.free(bad_header);
+        bad_header[tdta] = 0x55;
+        var report = try jpegz.validate(allocator, bad_header);
+        defer report.deinit(allocator);
+        try expectFinding(report, .sos_table_selector_invalid, .fail, tdta);
+        try std.testing.expectEqual(@as(usize, 1), countSeverity(report, .fail));
+        try std.testing.expect(report.codec_check == .decoded);
+        try expectNotJudged(report, &.{});
+
+        const pin_only = try allocator.dupe(u8, fixture);
+        defer allocator.free(pin_only);
+        pin_only[c.pin] ^= c.pin_xor;
+        var pin_report = try jpegz.validate(allocator, pin_only);
+        defer pin_report.deinit(allocator);
+        try expectFinding(pin_report, .entropy_padding_not_ones, .fail, c.pin_at);
+        const both = try allocator.dupe(u8, bad_header);
+        defer allocator.free(both);
+        both[c.pin] ^= c.pin_xor;
+        var both_report = try jpegz.validate(allocator, both);
+        defer both_report.deinit(allocator);
+        try expectFinding(both_report, .sos_table_selector_invalid, .fail, tdta);
+        try expectFinding(both_report, .entropy_padding_not_ones, .fail, c.pin_at);
+        try std.testing.expectError(error.InvalidMarker, jpegz.decode(allocator, bad_header));
+    }
+
+    // An invalid copy of the Cr scan after complete coverage keeps its one
+    // FAIL; the post-coverage check does not count it again.
+    const eoi = fixture.len - 2;
+    const extra = try std.mem.concat(allocator, u8, &.{ fixture[0..eoi], fixture[sos[2]..eoi], fixture[eoi..] });
+    defer allocator.free(extra);
+    const extra_tdta = eoi + 6;
+    extra[extra_tdta] = 0x55;
+    var extra_report = try jpegz.validate(allocator, extra);
+    defer extra_report.deinit(allocator);
+    try expectFinding(extra_report, .sos_table_selector_invalid, .fail, extra_tdta);
+    try std.testing.expectEqual(@as(usize, 1), countSeverity(extra_report, .fail));
+    try std.testing.expect(extra_report.codec_check == .decoded);
+
+    // A frame whose only scan is invalid has nothing to decode past: its
+    // FAIL blocks the codec check as before.
+    const single = @embedFile("fixtures/baseline_2x2_rgb.jpg");
+    var one: [16]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sosOffsets(single, &one));
+    const lone = try allocator.dupe(u8, single);
+    defer allocator.free(lone);
+    lone[one[0] + 6] = 0x55;
+    var lone_report = try jpegz.validate(allocator, lone);
+    defer lone_report.deinit(allocator);
+    try expectFinding(lone_report, .sos_table_selector_invalid, .fail, one[0] + 6);
+    try std.testing.expect(lone_report.codec_check == .not_run);
+}

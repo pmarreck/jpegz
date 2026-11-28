@@ -229,6 +229,8 @@ pub const Walk = struct {
     // codec check decodes past them (owner, 2026-11-28: record the error and
     // parse past it), so their FAILs do not block it.
     skip_scans: std.ArrayList(u64) = .empty,
+    // The FAILs those scans drew, all counted in nonblocking_fails.
+    skip_fails: usize = 0,
 };
 
 /// The segment being handled: its marker and body bounds.

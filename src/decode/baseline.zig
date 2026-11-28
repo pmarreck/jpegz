@@ -55,6 +55,7 @@ pub const isKIdOneFrame = @import("baseline_markers.zig").isKIdOneFrame;
 pub const isKIdOneScan = @import("baseline_markers.zig").isKIdOneScan;
 const ScanTables = @import("baseline_entropy.zig").ScanTables;
 const decodeScanT = @import("baseline_scan.zig").decodeScanT;
+const skip = @import("progressive_skip.zig");
 pub const transformBlockToPlane = @import("baseline_output.zig").transformBlockToPlane;
 pub const assembleOutputT = @import("baseline_output.zig").assembleOutputT;
 pub const assembleOutput = @import("baseline_output.zig").assembleOutput;
@@ -276,6 +277,11 @@ pub const DecodeOptions = struct {
     /// best-effort over error. The general-purpose `jpegz.decode`
     /// stays strict by default.
     lenient: bool = false,
+    /// Validation only: SOS marker offsets of scans the marker walk already
+    /// reported invalid. A multi-scan sequential frame skips them and
+    /// decodes the rest; the coverage checks then stand down, since they
+    /// would rest on the skipped headers.
+    skip_scans: []const u64 = &.{},
 };
 
 /// Decode an 8-bit baseline JPEG. Sequential / single-threaded.
@@ -317,6 +323,8 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
     // (no APP14 seen) → treat 4-comp as raw CMYK per libjpeg-turbo
     // default.
     var app14_color_transform: cmyk_mod.ColorTransform = .none;
+    // Validation skipped a listed scan before the first decoded one.
+    var skipped_first = false;
     // Its raw byte, for the conflict warning (undefined values included).
     var app14_transform_byte: u8 = 0;
     // Track whether the file declared JFIF (APP0 "JFIF\0") so that
@@ -400,6 +408,11 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
                 // No DHT before the first scan: Motion-JPEG relies on the
                 // T.81 K.3 tables, as libjpeg-turbo does (finding 69).
                 if (noTablesDefined(&dc_tables, &ac_tables)) installK3Tables(&dc_tables, &ac_tables);
+                if (skip.listed(options.skip_scans, pos - 2)) {
+                    skipped_first = true;
+                    pos = skip.entropyEnd(data, skip.headerEnd(data, pos));
+                    continue;
+                }
                 const scan = try parseSos(data, pos, &frame.?);
                 pos += parseSegmentLength(data, pos);
                 // 12-bit grayscale (A1 Part A) and 12-bit RGB (A1 Part B) take
@@ -413,10 +426,10 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
                 };
                 if (frame.?.precision == 12) {
                     return try decodeScanT(12, allocator, data, pos, &frame.?, scan, tables,
-                        options, app14_color_transform, saw_jfif);
+                        options, app14_color_transform, saw_jfif, skipped_first);
                 }
                 return try decodeScanT(8, allocator, data, pos, &frame.?, scan, tables,
-                    options, app14_color_transform, saw_jfif);
+                    options, app14_color_transform, saw_jfif, skipped_first);
             },
             // Standalone markers we can skip safely:
             0x01, 0xD0...0xD7 => continue, // TEM, RST0..RST7

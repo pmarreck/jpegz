@@ -18,6 +18,7 @@ const emitFinding = @import("baseline.zig").emitFinding;
 const FrameInfo = @import("baseline.zig").FrameInfo;
 const Error = @import("baseline.zig").Error;
 const DecodeOptions = @import("baseline.zig").DecodeOptions;
+const skip = @import("progressive_skip.zig");
 
 /// Find the next marker code the way libjpeg's next_marker does (T.81
 /// §B.1.1.2, markers are self-synchronizing): report and skip extraneous
@@ -85,11 +86,16 @@ pub fn walkToNextScan(
     ac_tables: *[4]?huffman.HuffmanTable,
     restart_interval: *u32,
     options: DecodeOptions,
-) Error!ScanSelection {
+    /// Set once a listed scan (`options.skip_scans`) is skipped. After that,
+    /// the frame's end returns null: which components the skipped scans
+    /// coded is not established, so coverage is not judged.
+    skipped: *bool,
+) Error!?ScanSelection {
     while (pos.* + 1 < data.len) {
         const marker = (try nextMarker(data, pos, options)) orelse continue;
         switch (marker) {
             0xD9 => {
+                if (skipped.*) return null;
                 try emitFinding(options, .fail, .truncated_stream, pos.* - 2,
                     "EOI before every component of the sequential frame was scanned");
                 return fail("eoi_before_all_components_scanned", error.TruncatedStream);
@@ -110,6 +116,11 @@ pub fn walkToNextScan(
                 pos.* += seg_len;
             },
             0xDA => {
+                if (skip.listed(options.skip_scans, pos.* - 2)) {
+                    skipped.* = true;
+                    pos.* = skip.entropyEnd(data, skip.headerEnd(data, pos.*));
+                    continue;
+                }
                 const scan = try parseSos(data, pos.*, frame);
                 pos.* += parseSegmentLength(data, pos.*);
                 return scan;
@@ -118,6 +129,7 @@ pub fn walkToNextScan(
             else => pos.* += parseSegmentLength(data, pos.*),
         }
     }
+    if (skipped.*) return null;
     // data.len is not a byte of the input, so this offset is not exact.
     if (options.findings_sink) |sink| try sink.emit(.fail, .truncated_stream, data.len,
         "data ended before every component of the sequential frame was scanned");
@@ -146,7 +158,8 @@ pub fn rejectPostCoverageScans(data: []const u8, start: usize, options: DecodeOp
 			else => {
 				const len = parseSegmentLength(data, pos);
 				if (len < 2 or pos + len > data.len) return;
-				if (marker == 0xda and repeated_cs == null) {
+				// A listed scan already drew its header FAIL (validation only).
+				if (marker == 0xda and repeated_cs == null and !skip.listed(options.skip_scans, pos - 2)) {
 					// A complete selector field gives the repeated component's
 					// exact byte; a shorter extra header names its SOS marker.
 					repeated_cs = if (len >= 8 and data[pos + 2] != 0) pos + 3 else pos - 2;

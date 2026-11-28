@@ -77,7 +77,7 @@ pub fn tablesDefined(scan: anytype, frame: anytype, dc_tables: anytype, ac_table
 
 /// End of the SOS segment whose length field is at `pos`, as the marker
 /// walk skips it: by its declared length, clamped to the data.
-fn headerEnd(data: []const u8, pos: usize) usize {
+pub fn headerEnd(data: []const u8, pos: usize) usize {
     if (pos + 2 > data.len) return data.len;
     const seg_len = (@as(usize, data[pos]) << 8) | data[pos + 1];
     return @min(data.len, pos + @max(seg_len, 2));

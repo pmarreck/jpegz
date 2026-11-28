@@ -58,6 +58,11 @@ pub fn checkCodec(allocator: Allocator, data: []const u8, variant: Variant, sink
             image.deinit(allocator);
             return;
         },
+        .baseline_huffman, .extended_huffman => {
+            var image = try @import("../decode/baseline.zig").decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = sink, .skip_scans = skip_scans });
+            image.deinit(allocator);
+            return;
+        },
         else => {},
     };
     var image = try types.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = sink });
@@ -137,6 +142,13 @@ pub fn shouldRunCodecCheck(variant: Variant) bool {
 /// Checks judged after the walk: scan-count findings, Huffman table bounds,
 /// the codec check and the missing-table findings.
 pub fn finish(w: *Walk) Allocator.Error!void {
+    // A sequential frame needs a decodable scan: when the walk listed every
+    // scan, their header FAILs block the codec check as before.
+    const sequential = w.report.variant == .baseline_huffman or w.report.variant == .extended_huffman;
+    if (sequential and w.skip_scans.items.len > 0 and w.skip_scans.items.len >= w.sos_count) {
+        w.nonblocking_fails -= w.skip_fails;
+        w.skip_scans.clearRetainingCapacity();
+    }
     // ── Step 3: After-loop sanity ──────────────────────────────
     // Known defect 68 only when that scan was the frame's only scan; in a
     // multi-scan file the same bytes are an ordinary FAIL 64.
