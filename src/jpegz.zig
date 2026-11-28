@@ -567,7 +567,7 @@ pub fn classicFindingVerdict(code: FindingCode, severity: Severity) StrictVerdic
 		.entropy_under_read, .coding_pass_overflow, .jp2_packets_walked_to_end, .zero_bitplane_overflow,
 		.packed_headers_mismatch, .jp2_trailing_bytes, .segmentation_symbol_mismatch, .profile_violation,
 		.reversible_exponent_mismatch, .cblk_contribution_ends_ff, .sos_table_selector_invalid,
-		.adobe_color_transform_undefined,
+		.adobe_color_transform_undefined, .lossless_sample_out_of_range,
 		=> .valid,
 	};
 	// A finding emitted as part of an admitted known defect classifies by its
@@ -1005,7 +1005,7 @@ pub const internal = struct {
     /// would already reject.
     pub fn losslessValidateWithFindings(data: []const u8, sink: *FindingsSink) DecodeError!void {
         const lossless = @import("decode/lossless.zig");
-        return lossless.validate(data, sink);
+        return lossless.validate(sink.allocator, data, sink);
     }
     /// Lossless cleanroom decode with lenient RST recovery. Same
     /// shape as `progressiveDecodeLenientWithFindings`.

@@ -223,6 +223,12 @@ pub const FindingCode = enum(u32) {
 	// encoder's transform (YCbCr for three components, YCCK for four), so
 	// the stream still decodes deterministically: a writer violation.
 	adobe_color_transform_undefined = 77,
+	// validate-assigned 2026-11-28 (owner ruling: WARN). A lossless sample
+	// whose reconstruction, modulo 2^16 (T.81 H.1.2), exceeds 2^P - 1: once
+	// per scan, exact at the MCU of the first, with the component, value
+	// and count. No conforming encoder writes one; decoding keeps the
+	// modulo-2^16 value.
+	lossless_sample_out_of_range = 78,
 
     // ── Lossless (T.81 §13) (100..119) ───────────────────────────
     lossless_predictor_invalid = 100,

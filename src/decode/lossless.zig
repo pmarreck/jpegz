@@ -48,6 +48,7 @@ const writeSample = lframe.writeSample;
 const computePredictorAt = lframe.computePredictorAt;
 /// SOF3 syntax validation (see lossless_validate.zig).
 pub const validate = @import("lossless_validate.zig").validate;
+const OutOfRange = @import("lossless_recon.zig").OutOfRange;
 
 /// Optional findings sink + future knobs. Mirrors the pattern in
 /// `baseline.zig`. Emit sites in lossless are the pre-SOS marker
@@ -272,6 +273,9 @@ fn decodeScan(
 
     var br = bitstream.BitReader.init(data[entropy_start..]);
     var rst: RestartCtx = .{ .interval = restart_interval };
+    // Finding 78: samples above 2^(P - Pt) - 1 before the point transform.
+    const max_reduced: i32 = (@as(i32, 1) << @intCast(precision - pt)) - 1;
+    var out_of_range: OutOfRange = .{};
 
     // For multi-component scans, per T.81 §A.2.4 / §H.1.2.1, samples are
     // interleaved per-MCU. With 1×1 sampling everywhere (our v1 limit),
@@ -336,6 +340,7 @@ fn decodeScan(
                     rst.force_initial = true;
                 }
             }
+            const mcu_mark = br.mark();
             var ci_scan: usize = 0;
             while (ci_scan < nc) : (ci_scan += 1) {
                 const pred: i32 = if ((x == 0 and y == 0) or rst.force_initial)
@@ -363,6 +368,8 @@ fn decodeScan(
                 }
                 const sample: i32 = (pred + diff) & 0xFFFF;
                 writeSample(work, 2, y, x, width, nc, ci_scan, @intCast(sample));
+                if (sample > max_reduced)
+                    out_of_range.note(frame.components[scan.comp_indices[ci_scan]].id, @intCast(sample), entropy_start + br.markOffset(mcu_mark));
             }
             // After the MCU's components are all decoded, clear the
             // initial-predictor flag and bump the per-RST counter.
@@ -382,6 +389,7 @@ fn decodeScan(
         break :zero br.marker_byte;
     };
     if (marker >= 0xD0 and marker <= 0xD7) return error.BackendError;
+    if (options.findings_sink) |sink| try out_of_range.report(sink, precision, pt);
     // T.81 A.4: "The output of the decoder is rescaled by multiplying by
     // 2^Pt." Prediction runs on the reduced samples above, so the rescale
     // follows the whole scan. The result is truncated to the container, as

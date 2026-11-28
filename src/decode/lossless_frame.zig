@@ -211,6 +211,12 @@ pub inline fn computePredictorAt(
     const a: i32 = sampleAt(out, sample_bytes, y, x - 1, w, nc, ci);
     const b: i32 = sampleAt(out, sample_bytes, y - 1, x, w, nc, ci);
     const c: i32 = sampleAt(out, sample_bytes, y - 1, x - 1, w, nc, ci);
+    return predict(selector, a, b, c);
+}
+
+/// T.81 Table H.1: the prediction from the left (a), above (b) and
+/// above-left (c) samples for selector 1..7.
+pub inline fn predict(selector: u8, a: i32, b: i32, c: i32) i32 {
     return switch (selector) {
         1 => a,
         2 => b,

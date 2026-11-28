@@ -13,6 +13,7 @@ pub const Error = errors.DecodeError;
 const parseSegmentLength = @import("segment.zig").parseSegmentLength;
 
 const lframe = @import("lossless_frame.zig");
+const recon_mod = @import("lossless_recon.zig");
 const RestartCtx = lframe.RestartCtx;
 const ComponentInfo = lframe.ComponentInfo;
 const FrameInfo = lframe.FrameInfo;
@@ -24,15 +25,17 @@ const sampleAt = lframe.sampleAt;
 const writeSample = lframe.writeSample;
 const computePredictorAt = lframe.computePredictorAt;
 
-/// Validate lossless Huffman syntax without allocating or upsampling pixels.
+/// Validate lossless Huffman syntax without producing or upsampling pixels.
 /// Supports a single full-component scan (1..4 components), including unequal
 /// sampling. DNL and separated component scans remain explicitly unsupported.
 /// Offsets identify the payload-relative detection cursor, not the byte whose
-/// mutation caused desynchronization. No sample-domain or image-content claim.
-pub fn validate(data: []const u8, sink: *findings_mod.FindingsSink) Error!void {
+/// mutation caused desynchronization. Samples are reconstructed one MCU row
+/// at a time (lossless_recon.zig) only to judge their range (finding 78); no
+/// other sample-domain or image-content claim.
+pub fn validate(allocator: Allocator, data: []const u8, sink: *findings_mod.FindingsSink) Error!void {
     var offset: usize = 0;
     const findings_start = sink.items().len;
-    validateSyntax(data, &offset, sink) catch |err| {
+    validateSyntax(allocator, data, &offset, sink) catch |err| {
         const typed = for (sink.items()[findings_start..]) |finding| {
             if (finding.severity == .fail) break true;
         } else false;
@@ -43,7 +46,7 @@ pub fn validate(data: []const u8, sink: *findings_mod.FindingsSink) Error!void {
     };
 }
 
-pub fn validateSyntax(data: []const u8, offset: *usize, sink: *findings_mod.FindingsSink) Error!void {
+pub fn validateSyntax(allocator: Allocator, data: []const u8, offset: *usize, sink: *findings_mod.FindingsSink) Error!void {
     if (data.len < 2) return error.TruncatedStream;
     if (data[0] != 0xff or data[1] != 0xd8) return error.InvalidMarker;
     var pos: usize = 2;
@@ -91,7 +94,7 @@ pub fn validateSyntax(data: []const u8, offset: *usize, sink: *findings_mod.Find
                 if (scan.predictor < 1 or scan.predictor > 7) return error.InvalidMarker;
                 if (scan.point_transform >= frame.?.precision) return error.NotImplemented;
                 pos += len;
-                pos = try validateEntropy(data, pos, &frame.?, &scan, &tables, restart, offset, sink);
+                pos = try validateEntropy(allocator, data, pos, &frame.?, &scan, &tables, restart, offset, sink);
                 scanned = true;
                 continue;
             },
@@ -102,7 +105,7 @@ pub fn validateSyntax(data: []const u8, offset: *usize, sink: *findings_mod.Find
     }
 }
 
-pub fn validateEntropy(data: []const u8, start: usize, frame: *const FrameInfo, scan: *const ScanInfo, tables: *const [4]?huffman.HuffmanTable, restart: u16, offset: *usize, sink: *findings_mod.FindingsSink) Error!usize {
+pub fn validateEntropy(allocator: Allocator, data: []const u8, start: usize, frame: *const FrameInfo, scan: *const ScanInfo, tables: *const [4]?huffman.HuffmanTable, restart: u16, offset: *usize, sink: *findings_mod.FindingsSink) Error!usize {
     var max_h: usize = 1;
     var max_v: usize = 1;
     var samples_per_mcu: usize = 0;
@@ -119,6 +122,14 @@ pub fn validateEntropy(data: []const u8, start: usize, frame: *const FrameInfo, 
     for (scan.comp_indices[0..scan.num_components]) |ci| {
         if (tables[frame.components[ci].dc_table] == null) return error.InvalidMarker;
     }
+    // A non-interleaved scan's MCU is one sample of its component.
+    var comps: [4]recon_mod.Comp = undefined;
+    for (scan.comp_indices[0..scan.num_components], 0..) |ci, j| {
+        const comp = frame.components[ci];
+        comps[j] = .{ .id = comp.id, .h = if (interleaved) comp.h_factor else 1, .v = if (interleaved) comp.v_factor else 1 };
+    }
+    var recon = try recon_mod.Recon.init(allocator, frame.width, frame.height, if (interleaved) max_h else 1, if (interleaved) max_v else 1, columns, comps[0..scan.num_components], scan.predictor, frame.precision, scan.point_transform);
+    defer recon.deinit();
     var br = bitstream.BitReader.init(data[start..]);
     // Update the cursor even when lookahead encountered an early marker.
     errdefer offset.* = start + br.byte_pos;
@@ -140,11 +151,13 @@ pub fn validateEntropy(data: []const u8, start: usize, frame: *const FrameInfo, 
             }
             br.skipPastMarker();
             expected_rst = 0xd0 + ((expected_rst - 0xd0 + 1) & 7);
+            recon.restart(mcu / columns);
         }
-        for (scan.comp_indices[0..scan.num_components]) |ci| {
+        const mcu_mark = br.mark();
+        for (scan.comp_indices[0..scan.num_components], 0..) |ci, si| {
             const comp = frame.components[ci];
             const count = if (interleaved) @as(usize, comp.h_factor) * comp.v_factor else 1;
-            for (0..count) |_| {
+            for (0..count) |k| {
                 const code_mark = br.mark();
                 const category = tables[comp.dc_table].?.decode(&br) catch return dataFault(&br, start, sink, code_mark);
                 if (category > 16) {
@@ -155,10 +168,18 @@ pub fn validateEntropy(data: []const u8, start: usize, frame: *const FrameInfo, 
                 }
                 // H.1.2.2: category16 carries no amplitude; other nonzero
                 // categories carry that many bits. Predictor4 can exceed P.
-                if (category > 0 and category < 16)
-                    _ = br.readBits(@intCast(category)) catch return dataFault(&br, start, sink, null);
+                var diff: i32 = 0;
+                if (category == 16) {
+                    diff = 32768;
+                } else if (category > 0) {
+                    const bits = br.readBits(@intCast(category)) catch return dataFault(&br, start, sink, null);
+                    diff = huffman.extendSign(bits, @intCast(category));
+                }
+                if (recon.sample(si, k, mcu % columns, mcu / columns, diff)) |value|
+                    recon.out_of_range.note(comp.id, value, start + br.markOffset(mcu_mark));
             }
         }
+        if ((mcu + 1) % columns == 0) recon.endMcuRow();
     }
     const marker = br.finishHuffmanSegment() catch |err| try zeroPadMarker(&br, err, start, sink);
     if (marker == 0xdc) return error.NotImplemented;
@@ -166,6 +187,9 @@ pub fn validateEntropy(data: []const u8, start: usize, frame: *const FrameInfo, 
         try sink.emitExact(.fail, .restart_marker_unexpected, start + br.byte_pos, "restart marker after the final MCU of the scan");
         return error.InvalidMarker;
     }
+    // Only a scan read to its end is judged: after a fault the samples may
+    // be the damage's, not the writer's.
+    try recon.out_of_range.report(sink, frame.precision, scan.point_transform);
     return start + br.byte_pos;
 }
 

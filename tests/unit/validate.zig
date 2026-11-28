@@ -25,4 +25,5 @@ test {
     _ = @import("validate_idct_range.zig");
     _ = @import("validate_scan_skip.zig");
     _ = @import("validate_tolerant_decode.zig");
+    _ = @import("validate_lossless_out_of_range.zig");
 }

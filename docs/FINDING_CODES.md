@@ -52,7 +52,8 @@ coordinator approved codes before 2026-11-06).
 | 74 | `entropy_decode_invalid` | jpegz | validate approval, 2026-11-22 | 98983f8 (2026-11-22) |
 | 75 | `sos_table_selector_invalid` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
 | 76 | `scan_not_judged` | jpegz | validate approval, 2026-11-28 | d0bfbb8 (2026-11-28) |
-| 77 | `adobe_color_transform_undefined` | jpegz | validate approval, 2026-11-28 | this commit (2026-11-28) |
+| 77 | `adobe_color_transform_undefined` | jpegz | validate approval, 2026-11-28 | 5605b53 (2026-11-28) |
+| 78 | `lossless_sample_out_of_range` | jpegz | validate approval, 2026-11-28 | this commit (2026-11-28) |
 | 100 | `lossless_predictor_invalid` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 101 | `lossless_pointtransform_invalid` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 120 | `jpegls_invalid_run_mode` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |

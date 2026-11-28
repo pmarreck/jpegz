@@ -34,7 +34,7 @@ const checkSequentialScanField = @import("validator_sos.zig").checkSequentialSca
 /// findings in `sink`. `skip_scans` lists progressive scans the marker walk
 /// already reported invalid; the decode skips them and judges the rest.
 pub fn checkCodec(allocator: Allocator, data: []const u8, variant: Variant, sink: *types.FindingsSink, skip_scans: []const u64) errors.DecodeError!void {
-    if (variant == .lossless_huffman) return @import("../decode/lossless.zig").validate(data, sink);
+    if (variant == .lossless_huffman) return @import("../decode/lossless.zig").validate(allocator, data, sink);
     // Straight to the JPEG-LS decoder: the general dispatcher would fall
     // through an unsupported JPEG-LS scan into the T.81 decoders.
     if (variant == .jpegls) {
