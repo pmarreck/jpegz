@@ -13,3 +13,13 @@ sample (x, y) = (8x mod 256, 8y mod 256, 3xy mod 256).
 | Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
 |---|---|---|---|---|
 | `huffman_restart_32x32_rgb420_progressive_1b.jpg` | `-progressive` | 4 per interleaved DC scan, 16 or 4 per component AC scan | 991 | `b2399463e7064420028e64a48b0f0e505c0076dfdea87da44fc3c4eb117991f1` |
+
+The 64x64 fixture (2026-11-28) gives the luma AC scans 64 restart
+intervals, more than the 16 that tolerant decoding judges together before
+it hypothesizes a damaged Huffman table. Same command and encoder, from a
+64x64 binary PPM (maxval 255) with sample (x, y) = (4x mod 256, 4y mod
+256, 3xy mod 256).
+
+| Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
+|---|---|---|---|---|
+| `huffman_restart_64x64_rgb420_progressive_1b.jpg` | `-progressive` | 16 per interleaved DC scan, 64 or 16 per component AC scan | 2266 | `111c0e38dfae200e8454bf2ebac69bfb2163ff46601eb6f5d400470b0184be99` |

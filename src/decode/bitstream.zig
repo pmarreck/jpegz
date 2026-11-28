@@ -265,6 +265,15 @@ pub const BitReader = struct {
         self.seekToMarker();
     }
 
+    /// Stop reading the scan: drop the buffered bits and move to the next
+    /// marker that is not an RST, where the scan's entropy data ends.
+    pub fn skipToScanEnd(self: *BitReader) void {
+        var i = self.byte_pos;
+        while (i + 1 < self.data.len and !(self.data[i] == 0xFF and self.data[i + 1] != 0x00 and self.data[i + 1] != 0xFF and (self.data[i + 1] < 0xD0 or self.data[i + 1] > 0xD7))) i += 1;
+        self.byte_pos = @min(i, self.data.len);
+        self.seekToMarker();
+    }
+
     pub fn seekToMarker(self: *BitReader) void {
         // Drop padding bits — at restart boundaries these are 1-bits
         // the encoder added to reach byte alignment before the marker.

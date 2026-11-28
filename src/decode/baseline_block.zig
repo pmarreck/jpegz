@@ -50,6 +50,8 @@ pub fn transformBlockRow(
 /// of the scan; from that point on, every remaining block decode
 /// short-circuits to zero coefficients (no extra findings, no
 /// re-reading of an exhausted bitstream).
+const SectionWatch = @import("section_watch.zig").SectionWatch;
+
 pub const LenientState = struct {
     lenient: bool,
     sink: ?*findings_mod.FindingsSink,
@@ -60,6 +62,8 @@ pub const LenientState = struct {
     /// 2026-11-28): its blocks stay zero until the next restart marker.
     /// Unlike truncation, later scans still decode.
     abandoned: bool = false,
+    /// Repeated interval failures (section_watch.zig).
+    watch: SectionWatch = .{},
 
     /// An exact FAIL at `byte_pos` within the scan data (validate rulings
     /// 2026-11-22: 74 for a code with no valid decode, 58 for a category past
@@ -77,6 +81,7 @@ pub const LenientState = struct {
     fn abandon(self: *LenientState, br: *bitstream.BitReader, out: *[64]i32) bool {
         if (!self.lenient) return false;
         br.abandonToMarker();
+        self.watch.fault();
         self.abandoned = true;
         @memset(out, 0);
         return true;
@@ -85,6 +90,7 @@ pub const LenientState = struct {
     inline fn emitOnce(self: *LenientState, byte_pos: usize) Error!void {
         if (self.truncation_seen) return;
         self.truncation_seen = true;
+        self.watch.fault();
         if (self.sink) |s| {
             s.emit(.warn, .insufficient_data, @intCast(self.base + byte_pos),
                 "Corrupt JPEG data: premature end of data segment") catch
@@ -118,6 +124,8 @@ pub fn decodeBlockCoefficients(
     const dc_t = dc_tables[comp.dc_table] orelse return fail("block_dc_table_null", error.InvalidMarker);
     const ac_t = ac_tables[comp.ac_table] orelse return fail("block_ac_table_null", error.InvalidMarker);
     const qt = quant_tables[comp.qt_index] orelse return fail("block_qt_null", error.InvalidMarker);
+    // The indexes above are 0..3. A fault blames the table being read.
+    lenient.watch.reading = .{ .class = .dc, .id = @truncate(comp.dc_table) };
 
     // T.81 §F.1.4.1 (DC), §F.1.4.2 (AC), Table F.1: at P=8 DC SSSS ≤ 11
     // and AC SSSS ≤ 10; at P=12 (extended sequential) DC SSSS ≤ 15 and
@@ -168,6 +176,7 @@ pub fn decodeBlockCoefficients(
     zz[0] = prev_dc[ci];
 
     // ── 63 AC coefficients (T.81 §F.2.2.2) ─────────────────────
+    lenient.watch.reading = .{ .class = .ac, .id = @truncate(comp.ac_table) };
     var k: usize = 1;
     while (k < 64) {
         const ac_mark = br.mark();

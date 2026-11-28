@@ -22,6 +22,7 @@ const Error = @import("baseline.zig").Error;
 const DecodeOptions = @import("baseline.zig").DecodeOptions;
 const ScanSelection = @import("baseline_markers.zig").ScanSelection;
 const LenientState = @import("baseline_block.zig").LenientState;
+const table_repair = @import("table_repair.zig");
 const decodeBlockCoefficients = @import("baseline_block.zig").decodeBlockCoefficients;
 
 /// Decoder tables that segments between scans may redefine (T.81 §B.2.4).
@@ -52,14 +53,43 @@ const ScanEnd = struct {
 /// A restart-interval boundary. After an abandoned interval the reader is
 /// at the next marker: an RST resynchronizes as usual; any other marker
 /// ends the scan, so its remaining intervals stay abandoned (zero).
-fn restartBoundary(br: *bitstream.BitReader, base: usize, expected_rst: *u8, prev_dc: *[4]i32, mcus_since_rst: *u32, options: DecodeOptions, state: *LenientState) Error!void {
-    if (state.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, expected_rst: *u8, prev_dc: *[4]i32, mcus_since_rst: *u32, options: DecodeOptions, state: *LenientState, interval_start: *u64, layout: *const table_repair.Layout) Error!void {
+    // Evidence of a damaged Huffman table stops the scan (owner,
+    // 2026-11-28; section_watch.zig, table_repair.zig).
+    if (!state.watch.stopped) {
+        const failed = state.abandoned or state.truncation_seen or !table_repair.boundaryClean(br);
+        switch (state.watch.endInterval(failed, interval_start.*, base + br.byte_pos)) {
+            .none => {},
+            .suspect => {
+                var fb: [16]u64 = undefined;
+                var gb: [3]u64 = undefined;
+                if (table_repair.search(data, base, layout.*, state.watch.samples(true, &fb), state.watch.samples(false, &gb), state.watch.recentFailures())) |r| {
+                    try state.watch.reportRepair(options.findings_sink, r, data, base);
+                    stopScan(br, state);
+                }
+            },
+            .persistent => {
+                try state.watch.reportPersistent(options.findings_sink, data, base);
+                stopScan(br, state);
+            },
+        }
+    }
+    if (state.watch.stopped or (state.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7))) {
         mcus_since_rst.* = 0;
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;
     }
     try handleRstResync(br, base, expected_rst, prev_dc, mcus_since_rst, options, &state.truncation_seen);
     state.abandoned = false;
+    interval_start.* = base + br.byte_pos;
+}
+
+/// The rest of the scan is not decoded: its blocks stay zero.
+fn stopScan(br: *bitstream.BitReader, state: *LenientState) void {
+    br.skipToScanEnd();
+    state.abandoned = true;
+    state.truncation_seen = false;
+    state.watch.stopped = true;
 }
 
 /// Phase 1 for one sequential scan: Huffman-decode and dequantize each data
@@ -87,6 +117,23 @@ pub fn decodeScanEntropy(
         .base = base,
     };
     const restart_interval = tables.restart_interval.*;
+    // The tables a damaged-table hypothesis can name, and what one restart
+    // interval codes, for the repair search (section_watch.zig).
+    var interval_start: u64 = base;
+    var layout: table_repair.Layout = .{ .kind = .sequential, .n_blocks = 0, .mcus = restart_interval, .precision = frame.precision };
+    for (scan.comp[0..scan.count]) |ci| {
+        const comp = frame.components[ci];
+        const dc: u2 = @truncate(comp.dc_table);
+        const ac: u2 = @truncate(comp.ac_table);
+        lenient_state.watch.use(.{ .class = .dc, .id = dc });
+        lenient_state.watch.use(.{ .class = .ac, .id = ac });
+        // A non-interleaved scan's MCU is one block.
+        const n: usize = if (scan.count > 1) @as(usize, comp.h_factor) * comp.v_factor else 1;
+        for (0..n) |_| if (layout.n_blocks < layout.blocks.len) {
+            layout.blocks[layout.n_blocks] = .{ .dc = dc, .ac = ac };
+            layout.n_blocks += 1;
+        };
+    }
 
     if (scan.count > 1) {
         var mcu_y: u32 = 0;
@@ -94,7 +141,7 @@ pub fn decodeScanEntropy(
             var mcu_x: u32 = 0;
             while (mcu_x < grid.mcu_cols) : (mcu_x += 1) {
                 if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                    try restartBoundary(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state);
+                    try restartBoundary(data, &br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state, &interval_start, &layout);
                 }
                 for (scan.comp[0..scan.count]) |ci| {
                     const comp = &frame.components[ci];
@@ -128,7 +175,7 @@ pub fn decodeScanEntropy(
             var bx: u32 = 0;
             while (bx < xi) : (bx += 1) {
                 if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                    try restartBoundary(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state);
+                    try restartBoundary(data, &br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state, &interval_start, &layout);
                 }
                 const linear: usize = (@as(usize, by) * @as(usize, grid.blocks_w[ci]) + @as(usize, bx)) * 64;
                 try decodeBlockCoefficients(&br, ci, comp, tables.dc, tables.ac, tables.quant,

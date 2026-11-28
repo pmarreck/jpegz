@@ -58,6 +58,8 @@ fn decodeProgressiveDcFirst(
     recovery: *ScanRecovery,
 ) Error!void {
     const dc_t = dc_tables[comp.dc_table] orelse return error.InvalidMarker;
+    // The index above is 0..3. A fault blames the table being read.
+    recovery.watch.reading = .{ .class = .dc, .id = @truncate(comp.dc_table) };
     const dc_mark = br.mark();
     const dc_size: u8 = dc_t.decode(br) catch |e| {
         if (br.markerHit()) {
@@ -97,6 +99,8 @@ fn decodeProgressiveDcRefine(
     scan: *const ScanInfo,
     recovery: *ScanRecovery,
 ) Error!void {
+    // DC refinement bits are raw: no table to blame.
+    recovery.watch.reading = null;
     const bit = br.readBits(1) catch {
         if (br.markerHit()) {
             try emitInsufficientData(recovery, br.byte_pos);
@@ -128,6 +132,7 @@ fn decodeProgressiveAcFirst(
         return;
     }
     const ac_t = ac_tables[comp.ac_table] orelse return error.InvalidMarker;
+    recovery.watch.reading = .{ .class = .ac, .id = @truncate(comp.ac_table) };
 
     var k: u8 = scan.ss;
     while (k <= scan.se) {
@@ -213,6 +218,7 @@ fn decodeProgressiveAcRefine(
     recovery: *ScanRecovery,
 ) Error!void {
     const ac_t = ac_tables[comp.ac_table] orelse return error.InvalidMarker;
+    recovery.watch.reading = .{ .class = .ac, .id = @truncate(comp.ac_table) };
     const positive: i16 = @as(i16, @intCast(@as(i32, 1) << @intCast(scan.al)));
     const negative: i16 = -positive;
 

@@ -17,6 +17,8 @@ const ScanInfo = @import("progressive.zig").ScanInfo;
 const Error = @import("progressive.zig").Error;
 const DecodeOptions = @import("progressive.zig").DecodeOptions;
 const decodeProgressiveBlock = @import("progressive_block.zig").decodeProgressiveBlock;
+const SectionWatch = @import("section_watch.zig").SectionWatch;
+const table_repair = @import("table_repair.zig");
 
 /// T.81 §F.2.1.3.2: at every restart-interval boundary, the entropy
 /// stream is realigned: bit buffer flushed to the next byte boundary,
@@ -143,6 +145,8 @@ pub const ScanRecovery = struct {
     abandoned: bool = false,
     /// Any interval of the scan was abandoned.
     abandoned_any: bool = false,
+    /// Repeated interval failures (section_watch.zig).
+    watch: SectionWatch = .{},
     /// The fault being handled already has its typed FAIL.
     faulted: bool = false,
 
@@ -169,6 +173,7 @@ fn abandon(recovery: *ScanRecovery, br: *bitstream.BitReader, err: Error) Error!
         s.emit(.fail, .huffman_table_corrupt, @intCast(recovery.base + br.byte_pos), "progressive entropy data decodes to a value past 16 bits") catch return error.OutOfMemory;
     };
     recovery.faulted = false;
+    recovery.watch.fault();
     br.abandonToMarker();
     recovery.abandoned = true;
     recovery.abandoned_any = true;
@@ -179,14 +184,46 @@ fn abandon(recovery: *ScanRecovery, br: *bitstream.BitReader, err: Error) Error!
 /// A restart boundary. After an abandoned interval the reader is at the
 /// next marker: an RST resynchronizes as usual; any other marker ends the
 /// scan, so its remaining intervals stay abandoned.
-fn restartBoundary(br: *bitstream.BitReader, base: usize, prev_dc: *[3]i16, eob_run: *u32, expected_rst: *u8, recovery: *ScanRecovery) Error!void {
-    if (recovery.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, prev_dc: *[3]i16, eob_run: *u32, expected_rst: *u8, recovery: *ScanRecovery, interval_start: *u64, layout: ?*const table_repair.Layout) Error!void {
+    // Evidence of a damaged Huffman table stops the scan (owner,
+    // 2026-11-28; section_watch.zig, table_repair.zig).
+    if (!recovery.watch.stopped) {
+        const failed = recovery.abandoned or recovery.truncated or eob_run.* != 0 or !table_repair.boundaryClean(br);
+        const sink = recovery.options.findings_sink;
+        switch (recovery.watch.endInterval(failed, interval_start.*, base + br.byte_pos)) {
+            .none => {},
+            .suspect => if (layout) |l| {
+                var fb: [16]u64 = undefined;
+                var gb: [3]u64 = undefined;
+                if (table_repair.search(data, base, l.*, recovery.watch.samples(true, &fb), recovery.watch.samples(false, &gb), recovery.watch.recentFailures())) |r| {
+                    try recovery.watch.reportRepair(sink, r, data, base);
+                    stopScan(br, recovery);
+                }
+            },
+            .persistent => {
+                try recovery.watch.reportPersistent(sink, data, base);
+                stopScan(br, recovery);
+            },
+        }
+    }
+    if (recovery.watch.stopped or (recovery.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7))) {
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;
     }
     try handleRestart(br, base, prev_dc, eob_run, expected_rst, recovery);
     recovery.truncated = false;
     recovery.abandoned = false;
+    interval_start.* = base + br.byte_pos;
+}
+
+/// The rest of the scan is not decoded, and its band is unknown to later
+/// refinements.
+fn stopScan(br: *bitstream.BitReader, recovery: *ScanRecovery) void {
+    br.skipToScanEnd();
+    recovery.abandoned = true;
+    recovery.abandoned_any = true;
+    recovery.truncated = true;
+    recovery.watch.stopped = true;
 }
 
 /// Record one recovery warning per damaged restart interval (or scan without
@@ -198,6 +235,7 @@ pub inline fn emitInsufficientData(
     if (!recovery.options.lenient) return error.BackendError;
     if (recovery.truncated) return;
     recovery.truncated = true;
+    recovery.watch.fault();
     if (recovery.options.findings_sink) |s| {
         s.emit(.warn, .insufficient_data, @intCast(recovery.base + byte_pos), "Corrupt JPEG data: premature end of data segment") catch
             return error.OutOfMemory;
@@ -224,6 +262,26 @@ pub fn decodeOneScan(
 ) Error!usize {
     var recovery: ScanRecovery = .{ .options = options, .base = entropy_start };
     defer abandoned.* = recovery.abandoned_any;
+    // The tables a damaged-table hypothesis can name (section_watch.zig): a
+    // DC first scan reads DC tables, an AC scan its AC table, and a DC
+    // refinement none.
+    // A first scan also gets the repair search's layout of one interval;
+    // a refinement none (its correction bits depend on earlier scans).
+    var interval_start: u64 = entropy_start;
+    var layout: table_repair.Layout = .{ .kind = if (scan.ss != 0) .ac_first else .dc_first, .n_blocks = 0, .mcus = restart_interval, .ss = scan.ss, .se = scan.se, .precision = frame.precision };
+    for (scan.comp_indices[0..scan.num_components]) |ci| {
+        const comp = frame.components[ci];
+        const dc: u2 = @truncate(comp.dc_table);
+        const ac: u2 = @truncate(comp.ac_table);
+        if (scan.ss != 0) recovery.watch.use(.{ .class = .ac, .id = ac }) else if (scan.ah == 0) recovery.watch.use(.{ .class = .dc, .id = dc });
+        if (scan.ah != 0) continue;
+        // A non-interleaved scan's MCU is one block.
+        const n: usize = if (scan.num_components > 1) @as(usize, comp.h_factor) * comp.v_factor else 1;
+        for (0..n) |_| if (layout.n_blocks < layout.blocks.len) {
+            layout.blocks[layout.n_blocks] = .{ .dc = dc, .ac = ac };
+            layout.n_blocks += 1;
+        };
+    }
     var br = bitstream.BitReader.init(data[entropy_start..]);
     var prev_dc: [3]i16 = .{ 0, 0, 0 };
     var eob_run: u32 = 0;
@@ -251,7 +309,7 @@ pub fn decodeOneScan(
             var mx: u32 = 0;
             while (mx < mcu_cols) : (mx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    try restartBoundary(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
+                    try restartBoundary(data, &br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery, &interval_start, if (layout.n_blocks > 0) &layout else null);
                     units_since_rst = 0;
                 }
                 var ci: usize = 0;
@@ -316,7 +374,7 @@ pub fn decodeOneScan(
             var bx: u32 = 0;
             while (bx < bw) : (bx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    try restartBoundary(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
+                    try restartBoundary(data, &br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery, &interval_start, if (layout.n_blocks > 0) &layout else null);
                     units_since_rst = 0;
                 }
                 const off: usize = (@as(usize, by) * @as(usize, stride) +

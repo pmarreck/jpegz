@@ -1,0 +1,234 @@
+//! Repeated restart-interval failures (owner, 2026-11-28). Tolerant
+//! decoding abandons a damaged restart interval and resumes at the next,
+//! so damage in a Huffman table every interval uses would fail every
+//! interval and report each. Owner: "Use a heuristic, with evidence", and
+//! "we try to aim for correctness, but also transparency."
+//!
+//! A scan stops only on evidence of table damage:
+//! - When more than 75% of the latest 16 intervals failed, a repair search
+//!   (table_repair.zig) looks for one edit to one Huffman table that makes
+//!   sampled failing intervals decode cleanly. Found, it names the table,
+//!   the byte and the value, and the scan stops.
+//! - Otherwise the scan stops only when more than 75% of at least 16
+//!   intervals spanning at least 16 KiB of entropy data failed: failures
+//!   that persist that far are a codebook's, not a burst's. The finding then
+//!   lists every table the scan uses, since which one is damaged is unknown.
+//! A burst of damage over many small intervals meets neither, so decoding
+//! continues past it.
+
+const std = @import("std");
+const FindingsSink = @import("findings.zig").FindingsSink;
+const repair_mod = @import("table_repair.zig");
+
+/// The latest intervals that can call for a repair search, and how many of
+/// them must fail (more than 75%).
+pub const window_len = 16;
+pub const fail_threshold = 13;
+/// Entropy data that failures must span, besides `window_len` intervals,
+/// to stop a scan without a repair. A lost disk sector (512 bytes) or
+/// flash page (4 KiB) is shorter.
+pub const persist_bytes = 16 * 1024;
+const ring_len = 1024;
+
+pub const Class = repair_mod.Class;
+pub const Table = repair_mod.Table;
+
+pub const Verdict = enum {
+    /// Keep decoding.
+    none,
+    /// Most of the latest intervals failed: run the repair search.
+    suspect,
+    /// Failures persisted across `persist_bytes`: stop without a repair.
+    persistent,
+};
+
+pub const SectionWatch = struct {
+    /// The latest intervals: whether each failed, where it started (file
+    /// offset), and its length in bytes.
+    failed: [ring_len]bool = undefined,
+    start: [ring_len]u64 = undefined,
+    bytes: [ring_len]u32 = undefined,
+    /// Ring position of the oldest interval in the byte window, and the
+    /// window's size, failures and bytes.
+    head: usize = 0,
+    count: usize = 0,
+    count_failed: usize = 0,
+    total_bytes: u64 = 0,
+    /// Every interval recorded so far (the newest is at `next - 1`).
+    next: usize = 0,
+    /// The tables the scan's header names.
+    uses: [2][4]bool = .{ .{false} ** 4, .{false} ** 4 },
+    /// The table being read now, kept current by the block decoder.
+    reading: ?Table = null,
+    /// Faults (and premature ends) that surfaced while each table was read.
+    faults: [2][4]u16 = .{ .{0} ** 4, .{0} ** 4 },
+    searched: bool = false,
+    stopped: bool = false,
+
+    /// The scan decodes with table `t`.
+    pub fn use(self: *SectionWatch, t: Table) void {
+        self.uses[@intFromEnum(t.class)][t.id] = true;
+    }
+
+    /// A fault (or premature end) in the current interval.
+    pub fn fault(self: *SectionWatch) void {
+        const t = self.reading orelse return;
+        const n = &self.faults[@intFromEnum(t.class)][t.id];
+        n.* +|= 1;
+    }
+
+    /// At the end of an interval that began at file offset `start` and ends
+    /// at `end`: record it and say what to do.
+    pub fn endInterval(self: *SectionWatch, failed: bool, start: u64, end: u64) Verdict {
+        if (self.stopped) return .none;
+        const slot = self.next % ring_len;
+        if (self.count == ring_len) self.drop();
+        self.failed[slot] = failed;
+        self.start[slot] = start;
+        self.bytes[slot] = @intCast(@min(end -| start, std.math.maxInt(u32)));
+        self.next += 1;
+        self.count += 1;
+        self.count_failed += @intFromBool(failed);
+        self.total_bytes += self.bytes[slot];
+        // Keep the shortest window of the latest intervals that still holds
+        // window_len of them and persist_bytes of data.
+        while (self.count > window_len and self.total_bytes - self.bytes[self.head] >= persist_bytes) self.drop();
+        if (self.count >= window_len and self.total_bytes >= persist_bytes and self.count_failed * 4 > self.count * 3) {
+            self.stopped = true;
+            return .persistent;
+        }
+        if (!self.searched and self.recentFailures() >= fail_threshold) {
+            self.searched = true;
+            return .suspect;
+        }
+        return .none;
+    }
+
+    fn drop(self: *SectionWatch) void {
+        self.count -= 1;
+        self.count_failed -= @intFromBool(self.failed[self.head]);
+        self.total_bytes -= self.bytes[self.head];
+        self.head = (self.head + 1) % ring_len;
+    }
+
+    /// Failures among the latest window_len intervals.
+    pub fn recentFailures(self: *const SectionWatch) usize {
+        if (self.next < window_len) return 0;
+        var n: usize = 0;
+        for (self.next - window_len..self.next) |i| n += @intFromBool(self.failed[i % ring_len]);
+        return n;
+    }
+
+    /// Start offsets of up to `out.len` of the latest window_len intervals
+    /// that failed (or, with `want_failed` false, that decoded).
+    pub fn samples(self: *const SectionWatch, want_failed: bool, out: []u64) []u64 {
+        var n: usize = 0;
+        var i = self.next;
+        while (i > self.next -| window_len and n < out.len) {
+            i -= 1;
+            if (self.failed[i % ring_len] != want_failed) continue;
+            out[n] = self.start[i % ring_len];
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// The finding for a repair the search found: FAIL 51, not exact, at
+    /// the edited byte.
+    pub fn reportRepair(self: *const SectionWatch, sink: ?*FindingsSink, r: repair_mod.Repair, data: []const u8, scan_at: usize) !void {
+        const s = sink orelse return;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const range = repair_mod.tableRange(data, scan_at, r.table).?;
+        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly, keeping {d} sampled good ones clean: ", .{ r.recent_failed, window_len, name(r.table.class), r.table.id, range[0], range[1], r.sampled, r.kept }) catch {};
+        switch (r.edit) {
+            .set => |e| {
+                w.print("reading byte {d} (symbol {d}) as ", .{ e.at, e.index }) catch {};
+                for (r.values[0..r.n_values], 0..) |v, i| w.print("{s}0x{X:0>2}", .{ if (i == 0) "" else " or ", v }) catch {};
+                w.print(" instead of 0x{X:0>2}", .{e.from}) catch {};
+            },
+            .swap => |e| w.print("swapping bytes {d} and {d} (symbols {d} and {d}, 0x{X:0>2} and 0x{X:0>2})", .{ e.at[0], e.at[1], e.index[0], e.index[1], e.value[0], e.value[1] }) catch {},
+        }
+        w.writeAll("; damage to that table hypothesized") catch {};
+        if (r.elsewhere > 0) w.print(" ({d} other passing edit{s} elsewhere)", .{ r.elsewhere, if (r.elsewhere == 1) "" else "s" }) catch {};
+        self.faultsRead(&w);
+        const at = switch (r.edit) {
+            .set => |e| e.at,
+            .swap => |e| e.at[0],
+        };
+        try s.emit(.fail, .huffman_table_corrupt, @intCast(at), w.buffered());
+    }
+
+    /// The finding when failures persisted with no repair: FAIL 51, not
+    /// exact, at the start of the first listed table's definition.
+    pub fn reportPersistent(self: *const SectionWatch, sink: ?*FindingsSink, data: []const u8, scan_at: usize) !void {
+        const s = sink orelse return;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var offset: ?usize = null;
+        w.print("decoding stopped after {d} of the last {d} restart intervals ({d} bytes, more than 75%) did not decode correctly, which no single edit to a Huffman table explains; damage to ", .{ self.count_failed, self.count, self.total_bytes }) catch {};
+        var used: usize = 0;
+        for (self.uses) |row| for (row) |u| {
+            used += @intFromBool(u);
+        };
+        w.writeAll(if (used == 1) "the scan's canonical Huffman table hypothesized:" else "one of the scan's canonical Huffman tables hypothesized:") catch {};
+        var first = true;
+        for (0..2) |c| for (0..4) |id| {
+            if (!self.uses[c][id]) continue;
+            const t: Table = .{ .class = @enumFromInt(c), .id = @intCast(id) };
+            w.print("{s} {s} {d} ", .{ if (first) "" else ",", name(t.class), t.id }) catch {};
+            first = false;
+            if (repair_mod.tableRange(data, scan_at, t)) |r| {
+                if (offset == null or r[0] < offset.?) offset = r[0];
+                w.print("(bytes {d} to {d})", .{ r[0], r[1] }) catch {};
+            } else w.writeAll("(no DHT before the scan defines it)") catch {};
+        };
+        self.faultsRead(&w);
+        try s.emit(.fail, .huffman_table_corrupt, @intCast(offset orelse scan_at), w.buffered());
+    }
+
+    /// Where the faults surfaced, which need not be the damaged table.
+    fn faultsRead(self: *const SectionWatch, w: *std.Io.Writer) void {
+        w.writeAll("; faults surfaced while reading") catch {};
+        var any = false;
+        for (0..2) |c| for (0..4) |id| {
+            const n = self.faults[c][id];
+            if (n == 0) continue;
+            w.print("{s} {s} {d}: {d}", .{ if (any) "," else "", name(@enumFromInt(c)), id, n }) catch {};
+            any = true;
+        };
+        if (!any) w.writeAll(" no table") catch {};
+    }
+};
+
+pub fn name(class: Class) []const u8 {
+    return if (class == .dc) "DC" else "AC";
+}
+
+test "a repair search is called for when more than 75% of the latest 16 intervals fail" {
+    var w: SectionWatch = .{};
+    // 12 of 16 is 75%: not more.
+    for (0..16) |i| try std.testing.expectEqual(Verdict.none, w.endInterval(i % 4 != 0, i * 10, i * 10 + 10));
+    try std.testing.expectEqual(Verdict.suspect, w.endInterval(true, 160, 170));
+    try std.testing.expectEqual(Verdict.none, w.endInterval(true, 170, 180)); // once
+    var buf: [4]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{ 170, 160, 150, 140 }, w.samples(true, &buf));
+    try std.testing.expectEqualSlices(u64, &.{ 120, 80 }, w.samples(false, buf[0..2]));
+}
+
+test "a scan stops without a repair only when failures span 16 intervals and 16 KiB" {
+    // A burst: 40 failed intervals of 100 bytes (4,000 bytes) does not stop.
+    var w: SectionWatch = .{};
+    for (0..40) |i| try std.testing.expect(w.endInterval(true, i * 100, i * 100 + 100) != .persistent);
+    // Failures that keep going past 16 KiB do.
+    var stopped = false;
+    for (40..400) |i| if (w.endInterval(true, i * 100, i * 100 + 100) == .persistent) {
+        stopped = true;
+        try std.testing.expectEqual(@as(usize, 163), i); // 164 intervals, 16,400 bytes
+        break;
+    };
+    try std.testing.expect(stopped);
+    // A mostly clean stretch never stops, however long.
+    var clean: SectionWatch = .{};
+    for (0..1000) |i| try std.testing.expect(clean.endInterval(i % 2 == 0, i * 100, i * 100 + 100) != .persistent);
+}

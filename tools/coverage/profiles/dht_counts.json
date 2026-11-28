@@ -1,0 +1,7 @@
+{ "profile": 1, "name": "dht_counts",
+  "description": "Noise in N count bytes of the first Huffman table in a random DHT segment (corruption_reader 0.9.0 stopgap, 2026-11-28; for files whose DHT segments hold one table each, and without an embedded thumbnail)",
+  "params": { "bytes": 1 },
+  "root": { "chain": [
+    { "kind": "pattern", "unit": "bytes", "trigger_pattern_bytes": "ffc4", "occurrence": "random", "offset": 5, "length": 16 },
+    { "kind": "scatter", "unit": "bytes", "count": "$bytes" },
+    { "op": "noise", "must_change": true } ] } }

@@ -532,6 +532,8 @@ test {
 	_ = @import("decode/cmyk.zig");
 	_ = @import("decode/findings.zig");
 	_ = @import("decode/progressive_skip.zig");
+	_ = @import("decode/section_watch.zig");
+	_ = @import("decode/table_repair.zig");
 }
 
 /// Classify one finding from the legacy `validate` report the way
