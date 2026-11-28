@@ -28,6 +28,9 @@ pub const Kind = enum {
     dc_first,
     /// Progressive AC first scan over Ss..Se, with EOB runs.
     ac_first,
+    /// Lossless (T.81 H.1.2.2): one DC-class difference code per sample;
+    /// category 16 has no extra bits.
+    lossless,
 };
 
 /// What one restart interval of a scan codes.
@@ -217,6 +220,10 @@ fn clean(data: []const u8, start: usize, layout: *const Layout, books: *const Bo
                     k += 1;
                 }
             },
+            .lossless => {
+                const s = read(&books[0][blk.dc], .dc, blk.dc, &br, rec) orelse return false;
+                if (s > 16 or (s < 16 and !bits(&br, s))) return false;
+            },
             .ac_first => {
                 if (eobrun > 0) {
                     eobrun -= 1;
@@ -274,7 +281,7 @@ fn allClean(data: []const u8, layout: *const Layout, books: *const Books, failin
 
 /// A symbol a table of `class` can hold in a `kind` scan.
 fn plausible(class: Class, v: u8, layout: *const Layout) bool {
-    if (class == .dc) return v <= layout.precision + 3;
+    if (class == .dc) return v <= if (layout.kind == .lossless) 16 else layout.precision + 3;
     const size = v & 0x0F;
     if (size == 0) return v == 0x00 or v == 0xF0 or layout.kind == .ac_first;
     return size <= layout.precision + 2;
@@ -291,7 +298,7 @@ pub fn search(data: []const u8, scan_at: usize, layout: Layout, failing: []const
         if (layout.kind != .ac_first and !books[0][blk.dc].loaded) {
             books[0][blk.dc] = Codebook.load(data, tableRange(data, scan_at, .{ .class = .dc, .id = blk.dc }) orelse return null);
         }
-        if (layout.kind != .dc_first and !books[1][blk.ac].loaded) {
+        if ((layout.kind == .sequential or layout.kind == .ac_first) and !books[1][blk.ac].loaded) {
             books[1][blk.ac] = Codebook.load(data, tableRange(data, scan_at, .{ .class = .ac, .id = blk.ac }) orelse return null);
         }
     }

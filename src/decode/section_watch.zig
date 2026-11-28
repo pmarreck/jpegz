@@ -140,7 +140,9 @@ pub const SectionWatch = struct {
         var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const range = repair_mod.tableRange(data, scan_at, r.table).?;
-        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly, keeping {d} sampled good ones clean: ", .{ r.recent_failed, window_len, name(r.table.class), r.table.id, range[0], range[1], r.sampled, r.kept }) catch {};
+        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly", .{ r.recent_failed, window_len, name(r.table.class), r.table.id, range[0], range[1], r.sampled }) catch {};
+        if (r.kept > 0) w.print(" and keeps the {d} sampled good interval{s} clean", .{ r.kept, if (r.kept == 1) "" else "s" }) catch {};
+        w.writeAll(": ") catch {};
         switch (r.edit) {
             .set => |e| {
                 w.print("reading byte {d} (symbol {d}) as ", .{ e.at, e.index }) catch {};

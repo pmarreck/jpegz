@@ -258,6 +258,15 @@ pub const BitReader = struct {
     /// After a fault in the entropy data: drop the buffered bits and move to
     /// the next marker (0xFF followed by a byte other than 0x00 or 0xFF), the
     /// next point where decoding can resynchronize.
+    /// The next marker at or after the read position (0xFF, then a byte
+    /// other than 0x00 or 0xFF), without moving: its offset and byte.
+    pub fn peekMarker(self: *const BitReader) ?struct { at: usize, byte: u8 } {
+        var i = self.byte_pos;
+        while (i + 1 < self.data.len and !(self.data[i] == 0xFF and self.data[i + 1] != 0x00 and self.data[i + 1] != 0xFF)) i += 1;
+        if (i + 1 >= self.data.len) return null;
+        return .{ .at = i, .byte = self.data[i + 1] };
+    }
+
     pub fn abandonToMarker(self: *BitReader) void {
         var i = self.byte_pos;
         while (i + 1 < self.data.len and !(self.data[i] == 0xFF and self.data[i + 1] != 0x00 and self.data[i + 1] != 0xFF)) i += 1;

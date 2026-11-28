@@ -23,3 +23,12 @@ it hypothesizes a damaged Huffman table. Same command and encoder, from a
 | Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
 |---|---|---|---|---|
 | `huffman_restart_64x64_rgb420_progressive_1b.jpg` | `-progressive` | 16 per interleaved DC scan, 64 or 16 per component AC scan | 2266 | `111c0e38dfae200e8454bf2ebac69bfb2163ff46601eb6f5d400470b0184be99` |
+
+The lossless fixture (2026-11-28) does the same for SOF3: `cjpeg -lossless 1
+-restart 1` (predictor 1, a restart every MCU row, so 64 intervals) from the
+same 64x64 PPM, same encoder. It codes all three components with one DC
+table, and `djpeg` decodes it without warnings.
+
+| Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
+|---|---|---|---|---|
+| `huffman_restart_64x64_rgb_lossless_p1_rst1.jpg` | `-lossless 1 -restart 1` | 64 | 8898 | `3ce86ff67a2eb4c5d25f74bee5363fa5bb79dd0ff8ef86d119b9be09a6b6767f` |

@@ -49,6 +49,8 @@ const computePredictorAt = lframe.computePredictorAt;
 /// SOF3 syntax validation (see lossless_validate.zig).
 pub const validate = @import("lossless_validate.zig").validate;
 const OutOfRange = @import("lossless_recon.zig").OutOfRange;
+const SectionWatch = @import("section_watch.zig").SectionWatch;
+const table_repair = @import("table_repair.zig");
 
 /// Optional findings sink + future knobs. Mirrors the pattern in
 /// `baseline.zig`. Emit sites in lossless are the pre-SOS marker
@@ -213,6 +215,88 @@ pub fn decodeWithOptions(allocator: Allocator, data: []const u8, options: Decode
 
 const parseSegmentLength = @import("segment.zig").parseSegmentLength;
 
+/// At a restart boundary of a tolerant decode: evidence of a damaged
+/// Huffman table stops the scan (owner, 2026-11-28; section_watch.zig,
+/// table_repair.zig), and the rest of its samples reconstruct with zero
+/// differences.
+fn watchBoundary(data: []const u8, br: *bitstream.BitReader, entropy_start: usize, watch: *SectionWatch, abandoned: *bool, interval_start: u64, layout: *const table_repair.Layout, sink: ?*findings_mod.FindingsSink) Error!void {
+    if (watch.stopped) return;
+    const failed = abandoned.* or !table_repair.boundaryClean(br);
+    const stop = switch (watch.endInterval(failed, interval_start, entropy_start + br.byte_pos)) {
+        .none => false,
+        .suspect => found: {
+            var fb: [16]u64 = undefined;
+            var gb: [3]u64 = undefined;
+            const r = table_repair.search(data, entropy_start, layout.*, watch.samples(true, &fb), watch.samples(false, &gb), watch.recentFailures()) orelse break :found false;
+            try watch.reportRepair(sink, r, data, entropy_start);
+            break :found true;
+        },
+        .persistent => persistent: {
+            try watch.reportPersistent(sink, data, entropy_start);
+            break :persistent true;
+        },
+    };
+    if (!stop) return;
+    br.skipToScanEnd();
+    abandoned.* = true;
+    watch.stopped = true;
+}
+
+/// One difference (T.81 H.1.2.2): a Huffman-coded category, then that many
+/// amplitude bits. SSSS=16 is the difference 32768, with no extra bits.
+/// Differences are taken modulo 2^16 at every precision, and predictors 4
+/// to 7 can leave the P-bit range, so a valid file below 16 bits can need it
+/// (libjpeg-turbo writes them at 15 bits with predictor 4). A fault records
+/// the finding the SOF3 validator gives it: data running into a marker is
+/// a premature end, a code matching no table entry 74 and a category past
+/// 16 is 58, both exact at the code.
+fn decodeDifference(br: *bitstream.BitReader, table: *const huffman.HuffmanTable, entropy_start: usize, options: DecodeOptions) Error!i32 {
+    const mark = br.mark();
+    const ssss: u8 = table.decode(br) catch {
+        if (options.findings_sink) |sink| if (br.marker_seen) {
+            try sink.emit(.warn, .insufficient_data, @intCast(entropy_start + br.byte_pos), "Corrupt JPEG data: premature end of data segment");
+        } else {
+            try sink.emitExact(.fail, .entropy_decode_invalid, entropy_start + br.markOffset(mark), "difference Huffman code matches no table entry");
+        };
+        return error.BackendError;
+    };
+    if (ssss > 16) {
+        if (options.findings_sink) |sink| {
+            var buf: [80]u8 = undefined;
+            try sink.emitExact(.fail, .dct_coefficient_overflow, entropy_start + br.markOffset(mark), std.fmt.bufPrint(&buf, "difference category {d} exceeds 16 (T.81 H.1.2.2)", .{ssss}) catch buf[0..0]);
+        }
+        return error.BackendError;
+    }
+    if (ssss == 16) return 32768;
+    if (ssss == 0) return 0;
+    const bits = br.readBits(@intCast(ssss)) catch {
+        if (options.findings_sink) |sink| try sink.emit(.warn, .insufficient_data, @intCast(entropy_start + br.byte_pos), "Corrupt JPEG data: premature end of data segment");
+        return error.TruncatedStream;
+    };
+    return huffman.extendSign(bits, @intCast(ssss));
+}
+
+/// Tolerant decoding at a scan end the boundary check rejected: record what
+/// the reader found (mixed pad bits are already reported), then move to the
+/// next marker. Whole bytes after the padding are FAIL 8 at the first.
+fn reportScanEnd(br: *bitstream.BitReader, err: anyerror, entropy_start: usize, options: DecodeOptions) Error!void {
+    const trailing = if (err == error.InvalidEntropyBoundary) br.trailingBytesAfterPadding() else null;
+    const from = br.byte_pos;
+    br.abandonToMarker();
+    const sink = options.findings_sink orelse return;
+    var buf: [96]u8 = undefined;
+    if (trailing) |t| {
+        try sink.emitExact(.fail, .extraneous_bytes_before_marker, entropy_start + t.first, std.fmt.bufPrint(&buf, "{d} whole {s} after valid padding before marker 0x{X:0>2}", .{ t.count, if (t.count == 1) "byte" else "bytes", t.marker }) catch buf[0..0]);
+    } else if (err == error.PaddingZeroBits) {
+        if (br.marker_seen and br.byte_pos > from) {
+            const n = br.byte_pos - from;
+            try sink.emit(.fail, .extraneous_bytes_before_marker, @intCast(entropy_start + from), std.fmt.bufPrint(&buf, "{d} whole {s} after zero padding before marker 0x{X:0>2}", .{ n, if (n == 1) "byte" else "bytes", br.marker_byte }) catch buf[0..0]);
+        }
+    } else if (err == error.InvalidEntropyBoundary) {
+        try sink.emit(.fail, .huffman_table_corrupt, @intCast(entropy_start + from), "invalid lossless Huffman entropy at scan end");
+    }
+}
+
 /// Decode the entropy-coded scan into a `width*height`-byte pixel
 /// buffer. Sample reconstruction per T.81 §H.1.2:
 ///   sample[x,y] = (predictor(x,y) + diff[x,y]) mod 2^16
@@ -264,6 +348,16 @@ fn decodeScan(
             dc_tables_per_comp[i] = &dc_tables[comp.dc_table].?;
         }
     }
+    // The tables a damaged-table hypothesis can name, and what one restart
+    // interval codes, for the repair search (section_watch.zig).
+    var watch: SectionWatch = .{};
+    var layout: table_repair.Layout = .{ .kind = .lossless, .n_blocks = nc, .mcus = restart_interval, .precision = frame.precision };
+    for (scan.comp_indices[0..nc], 0..) |ci, i| {
+        const t: u2 = @truncate(frame.components[ci].dc_table);
+        watch.use(.{ .class = .dc, .id = t });
+        layout.blocks[i] = .{ .dc = t };
+    }
+    var interval_start: u64 = entropy_start;
 
     // Initial predictor for the very first sample: 2^(P - Pt - 1).
     // For 8-bit Pt=0: initial = 128.
@@ -276,6 +370,9 @@ fn decodeScan(
     // Finding 78: samples above 2^(P - Pt) - 1 before the point transform.
     const max_reduced: i32 = (@as(i32, 1) << @intCast(precision - pt)) - 1;
     var out_of_range: OutOfRange = .{};
+    // A fault abandoned the rest of the restart interval (owner, 2026-11-28):
+    // its samples reconstruct with zero differences until the next restart.
+    var abandoned = false;
 
     // For multi-component scans, per T.81 §A.2.4 / §H.1.2.1, samples are
     // interleaved per-MCU. With 1×1 sampling everywhere (our v1 limit),
@@ -290,7 +387,18 @@ fn decodeScan(
             // entropy stream realigns. For lossless 1×1, each MCU = 1
             // sample per component. After RST, the next MCU's first
             // sample uses the initial predictor (per §H.1.2.2).
-            if (rst.interval > 0 and rst.samples_since == rst.interval) {
+            if (rst.interval > 0 and rst.samples_since == rst.interval) restart: {
+                if (options.lenient) try watchBoundary(data, &br, entropy_start, &watch, &abandoned, interval_start, &layout, options.findings_sink);
+                // After an abandoned interval the reader is at the next
+                // marker. Any marker but an RST ends the scan, so its
+                // remaining intervals stay abandoned.
+                if (abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+                    rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
+                    rst.samples_since = 0;
+                    rst.force_initial = true;
+                    break :restart;
+                }
+                abandoned = false;
                 // Validate before discarding padding. A copy preserves the
                 // existing cursor when opt-in recovery needs to resynchronize.
                 var boundary = br;
@@ -303,14 +411,19 @@ fn decodeScan(
                     }
                     if (!options.lenient) return error.BackendError;
                     if (err != error.PaddingNotOnes) if (options.findings_sink) |sink| {
-                        try sink.emit(.fail, .huffman_table_corrupt, @intCast(br.byte_pos), "invalid Huffman entropy or padding at restart boundary");
+                        try sink.emit(.fail, .huffman_table_corrupt, @intCast(entropy_start + br.byte_pos), "invalid Huffman entropy or padding at restart boundary");
                     };
                 }
+                // Data left before the expected RST belongs to this interval,
+                // so a tolerant decode moves to that marker, as libjpeg does.
+                // Any other next marker means the RST itself is missing, and
+                // decoding goes on from here.
+                if (options.lenient) if (br.peekMarker()) |m| if (m.byte == rst.expected_rst) br.abandonToMarker();
                 br.seekToMarker();
                 if (!br.marker_seen) {
                     if (options.lenient) {
                         if (options.findings_sink) |sink| {
-                            sink.emit(.warn, .restart_marker_missing, @intCast(br.byte_pos), "expected RSTm marker not found at restart-interval boundary; continuing with reset predictors") catch return error.OutOfMemory;
+                            sink.emit(.warn, .restart_marker_missing, @intCast(entropy_start + br.byte_pos), "expected RSTm marker not found at restart-interval boundary; continuing with reset predictors") catch return error.OutOfMemory;
                         }
                         rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
                         rst.samples_since = 0;
@@ -324,7 +437,7 @@ fn decodeScan(
                         if (options.findings_sink) |sink| {
                             var buf: [96]u8 = undefined;
                             const detail = std.fmt.bufPrint(&buf, "expected RST{d} (0x{x:0>2}) but got RST{d} (0x{x:0>2})", .{ rst.expected_rst - 0xD0, rst.expected_rst, br.marker_byte - 0xD0, br.marker_byte }) catch buf[0..0];
-                            sink.emit(.warn, .restart_marker_unexpected, @intCast(br.byte_pos), detail) catch return error.OutOfMemory;
+                            sink.emit(.warn, .restart_marker_unexpected, @intCast(entropy_start + br.byte_pos), detail) catch return error.OutOfMemory;
                         }
                         rst.expected_rst = 0xD0 + ((br.marker_byte - 0xD0 + 1) & 0x07);
                         br.skipPastMarker();
@@ -340,6 +453,7 @@ fn decodeScan(
                     rst.force_initial = true;
                 }
             }
+            if (rst.samples_since == 0) interval_start = entropy_start + br.byte_pos;
             const mcu_mark = br.mark();
             var ci_scan: usize = 0;
             while (ci_scan < nc) : (ci_scan += 1) {
@@ -352,20 +466,15 @@ fn decodeScan(
                 else
                     computePredictorAt(scan.predictor, work, 2, x, y, width, nc, ci_scan);
 
-                const ssss: u8 = dc_tables_per_comp[ci_scan].decode(&br) catch return error.BackendError;
-                if (ssss > 16) return error.BackendError;
-                var diff: i32 = 0;
-                if (ssss == 16) {
-                    // T.81 H.1.2.2: SSSS=16 is the difference 32768, with no
-                    // extra bits. Differences are taken modulo 2^16 at every
-                    // precision, and predictors 4 to 7 can leave the P-bit
-                    // range, so a valid file below 16 bits can need it
-                    // (libjpeg-turbo writes them at 15 bits with predictor 4).
-                    diff = 32768;
-                } else if (ssss > 0) {
-                    const bits = br.readBits(@intCast(ssss)) catch return error.TruncatedStream;
-                    diff = @intCast(huffman.extendSign(bits, @intCast(ssss)));
-                }
+                // An abandoned interval reconstructs with zero differences.
+                const diff: i32 = if (abandoned) 0 else decodeDifference(&br, dc_tables_per_comp[ci_scan], entropy_start, options) catch |err| skip: {
+                    if (!options.lenient) return err;
+                    watch.reading = .{ .class = .dc, .id = layout.blocks[ci_scan].dc };
+                    watch.fault();
+                    abandoned = true;
+                    br.abandonToMarker();
+                    break :skip 0;
+                };
                 const sample: i32 = (pred + diff) & 0xFFFF;
                 writeSample(work, 2, y, x, width, nc, ci_scan, @intCast(sample));
                 if (sample > max_reduced)
@@ -378,17 +487,26 @@ fn decodeScan(
         }
     }
 
-    const marker = br.finishHuffmanSegment() catch |err| zero: {
+    // An abandoned interval already left the reader at the marker, if any.
+    const marker: ?u8 = if (abandoned) (if (br.marker_seen) br.marker_byte else null) else br.finishHuffmanSegment() catch |err| zero: {
         if (err == error.PaddingNotOnes) {
             if (options.findings_sink) |sink| try sink.emitExact(.fail, .entropy_padding_not_ones, entropy_start + br.padByteOffset(), "mixed Huffman pad bits before scan marker (T.81 F.1.2.3)");
         }
-        if (err != error.PaddingZeroBits) return error.BackendError;
-        if (options.findings_sink) |sink| try sink.emitZeroPadding(entropy_start + br.padByteOffset(), br.padBitCount());
-        br.seekToMarker();
-        if (!br.marker_seen) return error.BackendError;
-        break :zero br.marker_byte;
+        if (err == error.PaddingZeroBits) {
+            if (options.findings_sink) |sink| try sink.emitZeroPadding(entropy_start + br.padByteOffset(), br.padBitCount());
+            br.seekToMarker();
+            if (br.marker_seen) break :zero br.marker_byte;
+        }
+        if (!options.lenient) return error.BackendError;
+        // Tolerant decoding: record the boundary fault, then take the next
+        // marker (owner, 2026-11-28).
+        try reportScanEnd(&br, err, entropy_start, options);
+        break :zero if (br.marker_seen) br.marker_byte else null;
     };
-    if (marker >= 0xD0 and marker <= 0xD7) return error.BackendError;
+    if (marker) |m| if (m >= 0xD0 and m <= 0xD7) {
+        if (!options.lenient) return error.BackendError;
+        if (options.findings_sink) |sink| try sink.emitExact(.fail, .restart_marker_unexpected, entropy_start + br.byte_pos, "restart marker after the final MCU of the scan");
+    };
     if (options.findings_sink) |sink| try out_of_range.report(sink, precision, pt);
     // T.81 A.4: "The output of the decoder is rescaled by multiplying by
     // 2^Pt." Prediction runs on the reduced samples above, so the rescale

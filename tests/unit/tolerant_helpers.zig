@@ -36,12 +36,14 @@ const Scan = struct {
     eob: [4]?Code = .{ null, null, null, null },
 };
 
-/// The parts of a baseline file the encoder below needs.
+/// The parts of a file the encoder below needs (sequential, progressive or
+/// lossless Huffman).
 pub const Parsed = struct {
     dc: [4]Table = .{ .{}, .{}, .{}, .{} },
     ac: [4]Table = .{ .{}, .{}, .{}, .{} },
     width: usize = 0,
     height: usize = 0,
+    precision: u8 = 0,
     ids: [4]u8 = undefined,
     sampling: [4][2]usize = undefined,
     nf: usize = 0,
@@ -57,7 +59,8 @@ pub const Parsed = struct {
             const len = (@as(usize, data[pos + 2]) << 8) | data[pos + 3];
             const body = data[pos + 4 .. pos + 2 + len];
             switch (marker) {
-                0xc0, 0xc1, 0xc2 => {
+                0xc0, 0xc1, 0xc2, 0xc3 => {
+                    p.precision = body[0];
                     p.height = (@as(usize, body[1]) << 8) | body[2];
                     p.width = (@as(usize, body[3]) << 8) | body[4];
                     p.nf = body[5];

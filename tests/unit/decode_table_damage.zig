@@ -91,7 +91,7 @@ test "damage to an AC table: the repair search names the table, the byte and the
     for (sink.items()) |f| overflows += @intFromBool(f.code == .dct_coefficient_overflow);
     try std.testing.expectEqual(@as(usize, 16), overflows); // then the scan stops
     var buf: [512]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly, keeping 0 sampled good ones clean: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
+    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
     const f = (try stopFinding(sink.items())) orelse return error.TestExpectedStopFinding;
     try std.testing.expectEqual(@as(?u64, e.at), f.offset);
     try std.testing.expectEqualStrings(want, f.detail.?);
@@ -166,7 +166,7 @@ test "a progressive scan's damaged table is named and its refinements are not ju
     defer sink.deinit();
     try decodeFindings(allocator, data, &sink);
     var buf: [512]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly, keeping 0 sampled good ones clean: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
+    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
     const f = (try stopFinding(sink.items())) orelse return error.TestExpectedStopFinding;
     try std.testing.expectEqualStrings(want, f.detail.?);
     var overflows: usize = 0;
@@ -205,4 +205,62 @@ test "a burst over many small intervals does not stop the scan" {
     var faults: usize = 0;
     for (sink.items()) |f| faults += @intFromBool(f.severity == .fail and f.code == .entropy_decode_invalid);
     try std.testing.expectEqual(@as(usize, 32), faults);
+}
+
+/// No restart-marker findings: the RSTs of these files are all in order.
+fn expectNoMarkerFindings(items: []const jpegz.Finding) !void {
+    for (items) |f| {
+        errdefer std.debug.print("{t}: {s}\n", .{ f.code, f.detail orelse "" });
+        try std.testing.expect(f.code != .restart_marker_unexpected and f.code != .restart_marker_missing);
+    }
+}
+
+test "damage to a lossless table: the repair search names the byte and the true value" {
+    // 64x64 RGB, predictor 1, one DC table for all components, a restart
+    // every row (64 intervals). A category symbol becomes another legal
+    // one; the decoder, out of step, leaves data before most RSTs.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg");
+    for ([_][2]u8{ .{ 0x08, 0x09 }, .{ 0x03, 0x02 } }) |c| {
+        errdefer std.debug.print("symbol 0x{X:0>2} as 0x{X:0>2}\n", .{ c[0], c[1] });
+        const e = entry(fixture, 0x00, c[0], 1);
+        const data = try dupeWith(allocator, fixture, e.at, c[1]);
+        defer allocator.free(data);
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        try decodeFindings(allocator, data, &sink);
+        const f = (try stopFinding(sink.items())) orelse return error.TestExpectedStopFinding;
+        const d = f.detail.?;
+        var buf: [256]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, d, try std.fmt.bufPrint(&buf, "one edit to canonical Huffman table DC 0 (bytes {d} to {d})", .{ e.begin, e.end })) != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, try std.fmt.bufPrint(&buf, ": reading byte {d} (symbol {d}) as 0x{X:0>2} instead of 0x{X:0>2};", .{ e.at, e.index, c[0], c[1] })) != null);
+        try std.testing.expectEqual(@as(?u64, e.at), f.offset);
+        try expectNoMarkerFindings(sink.items());
+    }
+}
+
+test "a lossless restart marker that is really missing: decoding goes on from the data after it" {
+    // RST k is cut out, so interval k+1's data follows interval k's. The
+    // next marker is then not the RST expected, so the decoder keeps reading
+    // where it is, and every sample matches the clean file's.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg");
+    const p = h.Parsed.of(fixture);
+    const span = h.interval(fixture, p.scans[0].entropy, 10);
+    try std.testing.expect(fixture[span[1]] == 0xff and fixture[span[1] + 1] >= 0xd0 and fixture[span[1] + 1] <= 0xd7);
+    const data = try std.mem.concat(allocator, u8, &.{ fixture[0..span[1]], fixture[span[1] + 2 ..] });
+    defer allocator.free(data);
+    var sink = jpegz.FindingsSink.init(allocator);
+    defer sink.deinit();
+    var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = &sink });
+    defer got.deinit(allocator);
+    var clean = try jpegz.decode(allocator, fixture);
+    defer clean.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+    var missing: usize = 0;
+    for (sink.items()) |f| {
+        missing += @intFromBool(f.code == .restart_marker_missing);
+        try std.testing.expect(f.code != .restart_marker_unexpected);
+    }
+    try std.testing.expectEqual(@as(usize, 1), missing);
 }
