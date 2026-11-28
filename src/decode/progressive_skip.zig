@@ -19,13 +19,32 @@ const FindingsSink = @import("findings.zig").FindingsSink;
 pub const Skipper = struct {
     list: []const u64,
     unknown: Unknown = .{},
+    /// Why a skipped scan left every coefficient unknown, when one did.
+    lost: ?Lost = null,
+
+    const Lost = enum {
+        /// Its SOS length is not 6 + 2*Ns, so its extent is unknown.
+        length,
+        /// Its components or band cannot be located (Ns, Cs, Ss or Se).
+        unlocated,
+
+        fn detail(self: Lost) []const u8 {
+            return switch (self) {
+                .length => "scan not judged: it follows a skipped scan whose SOS length is not 6 + 2*Ns",
+                .unlocated => "scan not judged: it follows a skipped scan whose components or band cannot be located",
+            };
+        }
+    };
 
     /// At an SOS whose length field is at `pos.*`, before its header is
     /// parsed: true when the scan is listed. Its band becomes unknown and
     /// `pos.*` moves to the marker that ends its entropy data.
     pub fn skipListed(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, frame: anytype) bool {
         if (!listed(self.list, sos_at)) return false;
-        if (bandOf(data, pos.*, frame)) |b| self.unknown.mark(b.comps[0..b.n], b.ss, b.se) else self.unknown.markAll();
+        if (bandOf(data, pos.*, frame)) |b| self.unknown.mark(b.comps[0..b.n], b.ss, b.se) else {
+            self.unknown.markAll();
+            if (self.lost == null) self.lost = if (lengthMismatch(data, pos.*)) .length else .unlocated;
+        }
         pos.* = entropyEnd(data, headerEnd(data, pos.*));
         return true;
     }
@@ -39,7 +58,8 @@ pub const Skipper = struct {
         if (self.list.len == 0) return false;
         const comps = scan.comp_indices[0..scan.num_components];
         if (!self.unknown.refinesUnknown(comps, scan.ss, scan.se, scan.ah)) return false;
-        try self.skipUnjudged(data, sos_at, pos, scan, sink, "scan not judged: it refines coefficients that a skipped invalid scan sets");
+        const detail = if (self.lost) |lost| lost.detail() else "scan not judged: it refines coefficients that a skipped scan sets";
+        try self.skipUnjudged(data, sos_at, pos, scan, sink, detail);
         return true;
     }
 
@@ -48,7 +68,7 @@ pub const Skipper = struct {
     /// such scan (one root cause, one record); a later one is not judged.
     pub fn skipTableless(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, frame: anytype, dc_tables: anytype, ac_tables: anytype, sink: ?*FindingsSink) !bool {
         if (self.list.len == 0 or tablesDefined(scan, frame, dc_tables, ac_tables)) return false;
-        try self.skipUnjudged(data, sos_at, pos, scan, sink, "scan not judged: it names a Huffman table that no DHT segment defines");
+        try self.skipUnjudged(data, sos_at, pos, scan, sink, "scan not judged: it names a Huffman table that no DHT segment defines, after the first such scan");
         return true;
     }
 
@@ -56,7 +76,7 @@ pub const Skipper = struct {
     /// INFO at its SOS marker, its band becomes unknown, and `pos.*` (past
     /// its header) moves past its entropy data.
     fn skipUnjudged(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, sink: ?*FindingsSink, detail: []const u8) !void {
-        if (sink) |s| try s.emitExact(.info, .unknown_marker, sos_at, detail);
+        if (sink) |s| try s.emitExact(.info, .scan_not_judged, sos_at, detail);
         self.unknown.mark(scan.comp_indices[0..scan.num_components], scan.ss, scan.se);
         pos.* = entropyEnd(data, pos.*);
     }
@@ -73,6 +93,15 @@ pub fn tablesDefined(scan: anytype, frame: anytype, dc_tables: anytype, ac_table
         if (!defined) return false;
     }
     return true;
+}
+
+/// True when the SOS length field at `pos` locates a valid Ns but is not
+/// 6 + 2*Ns.
+fn lengthMismatch(data: []const u8, pos: usize) bool {
+    if (pos + 3 > data.len) return false;
+    const seg_len = (@as(usize, data[pos]) << 8) | data[pos + 1];
+    const ns: usize = data[pos + 2];
+    return ns >= 1 and ns <= 4 and seg_len != 6 + 2 * ns;
 }
 
 /// End of the SOS segment whose length field is at `pos`, as the marker

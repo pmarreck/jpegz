@@ -4,12 +4,14 @@
 //! the header fault; the codec check skips that scan and judges the rest. A
 //! later AC refinement of coefficients the skipped scan sets cannot be
 //! decoded in step (its bit count depends on them), so it is skipped too and
-//! reported as not judged (INFO). Plain decodes keep failing at the scan.
+//! reported as not judged (INFO 76 scan_not_judged). Plain decodes keep failing
+//! at the scan.
 
 const std = @import("std");
 const jpegz = @import("jpegz");
 
-const not_judged = "scan not judged: it refines coefficients that a skipped invalid scan sets";
+const refines_skipped = "scan not judged: it refines coefficients that a skipped scan sets";
+const follows_length = "scan not judged: it follows a skipped scan whose SOS length is not 6 + 2*Ns";
 
 /// SOS marker offsets in file order. A stuffed entropy byte is never
 /// followed by 0xDA, so a plain search finds exactly the markers.
@@ -29,14 +31,16 @@ fn countSeverity(report: jpegz.ValidationReport, severity: jpegz.Severity) usize
     return n;
 }
 
-/// One INFO not-judged finding, exact at each of `at`, and no other.
-fn expectNotJudged(report: jpegz.ValidationReport, at: []const usize) !void {
+/// One INFO scan_not_judged (76) finding with `detail`, exact at each of
+/// `at`, and no other; no INFO unknown_marker either.
+fn expectNotJudged(report: jpegz.ValidationReport, at: []const usize, detail: []const u8) !void {
     var seen: usize = 0;
     for (report.findings.items) |f| {
-        if (f.code != .unknown_marker) continue;
+        try std.testing.expect(f.code != .unknown_marker);
+        if (f.code != .scan_not_judged) continue;
         try std.testing.expectEqual(jpegz.Severity.info, f.severity);
         try std.testing.expect(f.offset_is_exact);
-        try std.testing.expectEqualStrings(not_judged, f.detail.?);
+        try std.testing.expectEqualStrings(detail, f.detail.?);
         try std.testing.expect(std.mem.indexOfScalar(usize, at, @intCast(f.offset.?)) != null);
         seen += 1;
     }
@@ -82,7 +86,7 @@ test "an invalid progressive scan header is recorded, the scan skipped, and the 
         try std.testing.expectEqual(@as(usize, 1), countSeverity(report, .fail));
         // The two Y refinements over 1..63 (scans 5 and 9) refine what scan 4
         // sets; the DC, Cr and Cb refinements are judged.
-        try expectNotJudged(report, &.{ sos[5], sos[9] });
+        try expectNotJudged(report, &.{ sos[5], sos[9] }, refines_skipped);
         try std.testing.expect(report.codec_check == .decoded);
 
         // Entropy damage in a later scan (the Cr or Cb refinement) is found
@@ -102,7 +106,7 @@ test "an invalid progressive scan header is recorded, the scan skipped, and the 
         defer both_report.deinit(allocator);
         try expectFinding(both_report, .sos_table_selector_invalid, .fail, tdta);
         try expectFinding(both_report, fx.pin_code, .fail, fx.pin_at);
-        try expectNotJudged(both_report, &.{ sos[5], sos[9] });
+        try expectNotJudged(both_report, &.{ sos[5], sos[9] }, refines_skipped);
 
         // A plain decode still stops at the invalid scan.
         try std.testing.expectError(error.InvalidMarker, jpegz.decode(allocator, bad_header));
@@ -141,7 +145,7 @@ test "a progressive SOS length other than 6 + 2*Ns leaves later history and AC r
         try std.testing.expectEqual(@as(usize, 1), countSeverity(report, .fail));
         var at: [10]usize = undefined;
         for (c.unjudged, 0..) |i, k| at[k] = sos[i];
-        try expectNotJudged(report, at[0..c.unjudged.len]);
+        try expectNotJudged(report, at[0..c.unjudged.len], follows_length);
     }
 }
 
@@ -170,7 +174,7 @@ test "an invalid sequential scan header is recorded, the scan skipped, and the r
         try expectFinding(report, .sos_table_selector_invalid, .fail, tdta);
         try std.testing.expectEqual(@as(usize, 1), countSeverity(report, .fail));
         try std.testing.expect(report.codec_check == .decoded);
-        try expectNotJudged(report, &.{});
+        try expectNotJudged(report, &.{}, "");
 
         const pin_only = try allocator.dupe(u8, fixture);
         defer allocator.free(pin_only);

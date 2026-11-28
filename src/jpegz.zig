@@ -541,7 +541,7 @@ pub fn classicFindingVerdict(code: FindingCode, severity: Severity) StrictVerdic
 	const by_code: StrictVerdict = switch (code) {
 		.missing_eoi, .insufficient_data, .restart_marker_missing, .restart_marker_unexpected => .corrupt,
 		.entropy_padding_zero_bits, .huffman_table_full_all_ones, .sequential_scan_zero_se => .known_defect,
-		.unknown_marker, .unrecognized_container, .jxl_validator_unavailable => .indeterminate,
+		.unknown_marker, .unrecognized_container, .jxl_validator_unavailable, .scan_not_judged => .indeterminate,
 		.jfif_version_unchecked, .sof_component_id_duplicate, .huffman_tables_missing, .dnl_misplaced, .differential_frame_without_dhp, .missing_soi, .truncated_stream, .bad_marker_length, .duplicate_sof, .extraneous_bytes_before_marker,
 		.entropy_fill_bytes, .invalid_sof_precision, .huffman_table_corrupt, .quantization_table_corrupt,
 		.arithmetic_table_corrupt, .sof_component_count_invalid, .sos_component_mismatch,
@@ -1096,7 +1096,7 @@ test "classic per-finding verdict covers every code and severity" {
 	const corrupt_codes = [_]FindingCode{ .missing_eoi, .insufficient_data, .restart_marker_missing, .restart_marker_unexpected };
 	// A future JFIF version is a WARN-class deviation (validate, 2026-11-05),
 	// so it no longer leaves the file inconclusive.
-	const indeterminate_codes = [_]FindingCode{ .unknown_marker, .unrecognized_container, .jxl_validator_unavailable };
+	const indeterminate_codes = [_]FindingCode{ .unknown_marker, .unrecognized_container, .jxl_validator_unavailable, .scan_not_judged };
 	const severities = [_]Severity{ .pass, .info, .warn, .fail, .known_defect };
 	inline for (@typeInfo(FindingCode).@"enum".fields) |field| {
 		const code: FindingCode = @enumFromInt(field.value);

@@ -210,6 +210,13 @@ pub const FindingCode = enum(u32) {
 	// FAIL above 3 (no such destination); WARN for 2 or 3 in a baseline
 	// frame when that table is defined. Lossless Ta is not judged.
 	sos_table_selector_invalid = 75,
+	// validate-assigned 2026-11-28. INFO, exact at a scan's SOS marker: the
+	// scan was not decoded or judged because of an earlier skipped invalid
+	// scan. The detail names the reason: it refines coefficients a skipped
+	// scan sets, it names a Huffman table no DHT defines after the first 69,
+	// or it follows a skipped scan whose extent or band is unknown (SOS
+	// length not 6 + 2*Ns). Verdict class: indeterminate.
+	scan_not_judged = 76,
 
     // ── Lossless (T.81 §13) (100..119) ───────────────────────────
     lossless_predictor_invalid = 100,
