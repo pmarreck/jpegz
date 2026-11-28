@@ -255,6 +255,16 @@ pub const BitReader = struct {
     /// padding bits, so `marker_seen` hasn't fired via `refill()`. This
     /// method ensures the BitReader's marker_seen / marker_byte state
     /// reflects what's actually at byte_pos.
+    /// After a fault in the entropy data: drop the buffered bits and move to
+    /// the next marker (0xFF followed by a byte other than 0x00 or 0xFF), the
+    /// next point where decoding can resynchronize.
+    pub fn abandonToMarker(self: *BitReader) void {
+        var i = self.byte_pos;
+        while (i + 1 < self.data.len and !(self.data[i] == 0xFF and self.data[i + 1] != 0x00 and self.data[i + 1] != 0xFF)) i += 1;
+        self.byte_pos = @min(i, self.data.len);
+        self.seekToMarker();
+    }
+
     pub fn seekToMarker(self: *BitReader) void {
         // Drop padding bits — at restart boundaries these are 1-bits
         // the encoder added to reach byte alignment before the marker.

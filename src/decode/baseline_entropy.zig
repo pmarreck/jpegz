@@ -49,6 +49,19 @@ const ScanEnd = struct {
     truncated: bool,
 };
 
+/// A restart-interval boundary. After an abandoned interval the reader is
+/// at the next marker: an RST resynchronizes as usual; any other marker
+/// ends the scan, so its remaining intervals stay abandoned (zero).
+fn restartBoundary(br: *bitstream.BitReader, base: usize, expected_rst: *u8, prev_dc: *[4]i32, mcus_since_rst: *u32, options: DecodeOptions, state: *LenientState) Error!void {
+    if (state.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+        mcus_since_rst.* = 0;
+        expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+        return;
+    }
+    try handleRstResync(br, base, expected_rst, prev_dc, mcus_since_rst, options, &state.truncation_seen);
+    state.abandoned = false;
+}
+
 /// Phase 1 for one sequential scan: Huffman-decode and dequantize each data
 /// unit it codes into the frame-wide grid. T.81 §A.2.3: an interleaved scan
 /// (Ns > 1) walks frame MCUs of Hi×Vi blocks per selected component. §A.2.2:
@@ -81,7 +94,7 @@ pub fn decodeScanEntropy(
             var mcu_x: u32 = 0;
             while (mcu_x < grid.mcu_cols) : (mcu_x += 1) {
                 if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                    try handleRstResync(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state.truncation_seen);
+                    try restartBoundary(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state);
                 }
                 for (scan.comp[0..scan.count]) |ci| {
                     const comp = &frame.components[ci];
@@ -115,7 +128,7 @@ pub fn decodeScanEntropy(
             var bx: u32 = 0;
             while (bx < xi) : (bx += 1) {
                 if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                    try handleRstResync(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state.truncation_seen);
+                    try restartBoundary(&br, base, &expected_rst, &prev_dc, &mcus_since_rst, options, &lenient_state);
                 }
                 const linear: usize = (@as(usize, by) * @as(usize, grid.blocks_w[ci]) + @as(usize, bx)) * 64;
                 try decodeBlockCoefficients(&br, ci, comp, tables.dc, tables.ac, tables.quant,
@@ -127,15 +140,30 @@ pub fn decodeScanEntropy(
 
     // Account for every entropy bit before handing the marker back. Recovered
     // truncation already has an insufficient_data finding in the legacy API.
-    if (!lenient_state.truncation_seen) {
+    // An abandoned interval already left the reader at the marker.
+    if (!lenient_state.truncation_seen and !lenient_state.abandoned) {
         const marker = br.finishHuffmanSegment() catch |err| recovered: {
             // Whole bytes after valid padding are FAIL 8 (reportEntropyBoundary).
             try reportEntropyBoundary(&br, err, base, options, "invalid Huffman entropy or padding at end of scan");
-            // Pad bits carry no image data: lenient decoding keeps going when a
-            // marker follows them, as it does at restart boundaries. Every
-            // decode accepts the known all-zero pattern.
-            if (err == error.PaddingZeroBits or (options.lenient and err == error.PaddingNotOnes)) {
+            // Every decode accepts the known all-zero pad pattern when a
+            // marker follows it.
+            if (err == error.PaddingZeroBits) {
                 br.seekToMarker();
+                if (br.marker_seen) break :recovered br.marker_byte;
+            }
+            // Tolerant decoding keeps going: the fault is recorded above, and
+            // decoding resumes at the next marker (owner, 2026-11-28).
+            if (options.lenient) {
+                const skipped_from = br.byte_pos;
+                br.abandonToMarker();
+                // Whole bytes between all-zero padding and the marker are a
+                // fault the known-defect note does not cover: report them.
+                if (err == error.PaddingZeroBits and br.marker_seen and br.byte_pos > skipped_from) {
+                    const n = br.byte_pos - skipped_from;
+                    var buf: [96]u8 = undefined;
+                    const detail = std.fmt.bufPrint(&buf, "{d} whole {s} after zero padding before marker 0x{X:0>2}", .{ n, if (n == 1) "byte" else "bytes", br.marker_byte }) catch buf[0..0];
+                    try emitFinding(options, .fail, .extraneous_bytes_before_marker, base + skipped_from, detail);
+                }
                 if (br.marker_seen) break :recovered br.marker_byte;
             }
             return fail("scan_entropy_boundary", error.BackendError);

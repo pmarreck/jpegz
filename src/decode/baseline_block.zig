@@ -56,6 +56,10 @@ pub const LenientState = struct {
     /// File offset of the scan's `br.data[0]`.
     base: usize = 0,
     truncation_seen: bool = false,
+    /// A fault abandoned the rest of the restart interval (owner,
+    /// 2026-11-28): its blocks stay zero until the next restart marker.
+    /// Unlike truncation, later scans still decode.
+    abandoned: bool = false,
 
     /// An exact FAIL at `byte_pos` within the scan data (validate rulings
     /// 2026-11-22: 74 for a code with no valid decode, 58 for a category past
@@ -65,6 +69,17 @@ pub const LenientState = struct {
         var buf: [128]u8 = undefined;
         const detail = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..0];
         s.emitExact(.fail, code, @intCast(self.base + byte_pos), detail) catch return error.OutOfMemory;
+    }
+
+    /// Tolerant decoding, after a fault's FAIL is recorded: skip to the next
+    /// marker and leave this block and the rest of the interval zero. False
+    /// for a strict decode, which fails instead.
+    fn abandon(self: *LenientState, br: *bitstream.BitReader, out: *[64]i32) bool {
+        if (!self.lenient) return false;
+        br.abandonToMarker();
+        self.abandoned = true;
+        @memset(out, 0);
+        return true;
     }
 
     inline fn emitOnce(self: *LenientState, byte_pos: usize) Error!void {
@@ -95,7 +110,7 @@ pub fn decodeBlockCoefficients(
     // the same partial-recovery shape libjpeg-turbo emits: pixels up to
     // the truncation point are real, everything past is solid gray
     // (post-IDCT of an all-zero coefficient block + level shift).
-    if (lenient.truncation_seen) {
+    if (lenient.truncation_seen or lenient.abandoned) {
         @memset(out, 0);
         return;
     }
@@ -125,13 +140,16 @@ pub fn decodeBlockCoefficients(
             @memset(out, 0);
             return;
         }
-        if (!br.marker_seen) try lenient.fault(.entropy_decode_invalid, br.markOffset(dc_mark),
-            "DC Huffman code matches no table entry", .{});
+        if (!br.marker_seen) {
+            try lenient.fault(.entropy_decode_invalid, br.markOffset(dc_mark), "DC Huffman code matches no table entry", .{});
+            if (lenient.abandon(br, out)) return;
+        }
         return fail("dc_huffman_decode_failed", error.BackendError);
     };
     if (dc_size > max_dc_size) {
         try lenient.fault(.dct_coefficient_overflow, br.markOffset(dc_mark),
             "DC difference category {d} exceeds {d} for {d}-bit samples (T.81 F.1.2.1)", .{ dc_size, max_dc_size, precision });
+        if (lenient.abandon(br, out)) return;
         return fail("dc_size_too_large", error.BackendError);
     }
     var dc_diff: i32 = 0;
@@ -159,8 +177,10 @@ pub fn decodeBlockCoefficients(
                 @memset(out, 0);
                 return;
             }
-            if (!br.marker_seen) try lenient.fault(.entropy_decode_invalid, br.markOffset(ac_mark),
-                "AC Huffman code matches no table entry", .{});
+            if (!br.marker_seen) {
+                try lenient.fault(.entropy_decode_invalid, br.markOffset(ac_mark), "AC Huffman code matches no table entry", .{});
+                if (lenient.abandon(br, out)) return;
+            }
             return fail("ac_huffman_decode_failed", error.BackendError);
         };
         if (rs == 0x00) break; // EOB — rest of block is zero
@@ -168,6 +188,7 @@ pub fn decodeBlockCoefficients(
             k += 16; // ZRL — 16 zeros (already zeroed; just advance)
             if (k > 64) {
                 try lenient.fault(.entropy_decode_invalid, br.markOffset(ac_mark), "AC zero run past Se=63", .{});
+                if (lenient.abandon(br, out)) return;
                 return fail("ac_k_overflow", error.BackendError);
             }
             continue;
@@ -180,11 +201,13 @@ pub fn decodeBlockCoefficients(
         if (size > max_ac_size) {
             try lenient.fault(.dct_coefficient_overflow, br.markOffset(ac_mark),
                 "AC coefficient category {d} exceeds {d} for {d}-bit samples (T.81 F.1.2.2)", .{ size, max_ac_size, precision });
+            if (lenient.abandon(br, out)) return;
             return fail("ac_bad_size", error.BackendError);
         }
         k += run;
         if (k >= 64) {
             try lenient.fault(.entropy_decode_invalid, br.markOffset(ac_mark), "AC zero run past Se=63", .{});
+            if (lenient.abandon(br, out)) return;
             return fail("ac_k_overflow", error.BackendError);
         }
         const bits = br.readBits(@intCast(size)) catch {

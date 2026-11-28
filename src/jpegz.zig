@@ -210,7 +210,12 @@ pub const DecodeOptions = struct {
     /// `true` — tolerant decode. The cleanroom mirrors libjpeg-turbo's
     /// recovery behavior: truncated baseline scans yield partial
     /// pixels (the rest filled with solid gray from zero-coef IDCT
-    /// blocks). A scan whose header the decoder cannot use is skipped and
+    /// blocks). In sequential Huffman frames, damage inside a restart
+    /// interval (a code that matches no table, a category past the precision,
+    /// a zero run past the block) abandons only the rest of that interval,
+    /// which stays gray, and decoding resumes at the next restart marker or
+    /// after the scan; bytes between a scan's end and its marker are
+    /// skipped. A scan whose header the decoder cannot use is skipped and
     /// decoding continues (progressive Huffman, progressive arithmetic and
     /// multi-scan sequential frames), with any refinement that depends on
     /// it; libjpeg-turbo stops there instead. When a `findings_sink` is

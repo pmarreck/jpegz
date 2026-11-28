@@ -18,6 +18,7 @@ test {
     _ = @import("decode_arith_12bit.zig");
     _ = @import("decode_lossless.zig");
     _ = @import("decode_lenient_findings.zig");
+    _ = @import("decode_tolerant_entropy.zig");
     _ = @import("decode_public_findings.zig");
     _ = @import("decode_public_options_misc.zig");
     _ = @import("decode_jpegls_dnl_mapping.zig");
