@@ -217,6 +217,12 @@ pub const FindingCode = enum(u32) {
 	// or it follows a skipped scan whose extent or band is unknown (SOS
 	// length not 6 + 2*Ns). Verdict class: indeterminate.
 	scan_not_judged = 76,
+	// validate-assigned 2026-11-28. WARN, exact at an Adobe APP14
+	// ColorTransform byte outside 0, 1, 2 (Adobe TN 5116); detail names the
+	// value and the component count. Decoders read any nonzero byte as the
+	// encoder's transform (YCbCr for three components, YCCK for four), so
+	// the stream still decodes deterministically: a writer violation.
+	adobe_color_transform_undefined = 77,
 
     // ── Lossless (T.81 §13) (100..119) ───────────────────────────
     lossless_predictor_invalid = 100,

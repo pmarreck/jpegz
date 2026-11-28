@@ -149,6 +149,22 @@ pub fn finish(w: *Walk) Allocator.Error!void {
         w.nonblocking_fails -= w.skip_fails;
         w.skip_scans.clearRetainingCapacity();
     }
+    // Finding 77 (validate, 2026-11-28): an Adobe ColorTransform byte
+    // outside 0, 1, 2. Decoders read any nonzero byte as the encoder's
+    // transform, so the detail says what it means for this frame.
+    for (w.adobe_undefined.items) |at| {
+        const value = w.data[at];
+        const n = w.sof_component_count;
+        var dbuf: [160]u8 = undefined;
+        const detail = (if (!w.seen_sof)
+            std.fmt.bufPrint(&dbuf, "Adobe APP14 ColorTransform={d} is outside 0, 1, 2 (Adobe TN 5116); no frame declares a component count", .{value})
+        else if (n == 3 or n == 4)
+            std.fmt.bufPrint(&dbuf, "Adobe APP14 ColorTransform={d} is outside 0, 1, 2 (Adobe TN 5116); with {d} components it is read as {s}", .{ value, n, if (n == 3) "YCbCr" else "YCCK" })
+        else
+            std.fmt.bufPrint(&dbuf, "Adobe APP14 ColorTransform={d} is outside 0, 1, 2 (Adobe TN 5116); with {d} component(s) it has no effect", .{ value, n })) catch "Adobe APP14 ColorTransform is outside 0, 1, 2 (Adobe TN 5116)";
+        try addFinding(&w.report, w.allocator, .warn, .adobe_color_transform_undefined, at, detail);
+        w.report.findings.items[w.report.findings.items.len - 1].offset_is_exact = true;
+    }
     // ── Step 3: After-loop sanity ──────────────────────────────
     // Known defect 68 only when that scan was the frame's only scan; in a
     // multi-scan file the same bytes are an ordinary FAIL 64.

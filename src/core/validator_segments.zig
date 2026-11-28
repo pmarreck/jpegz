@@ -171,6 +171,12 @@ pub fn onApp(w: *Walk, s: Seg) Allocator.Error!void {
     {
         w.mpf_tiff = .{ .start = seg_body_start + 4, .end = seg_end };
     }
+    // Finding 77: an Adobe ColorTransform byte Adobe does not define.
+    if (marker_byte == 0xEE and seg_end >= seg_body_start + 12 and
+        std.mem.eql(u8, w.data[seg_body_start .. seg_body_start + 6], "Adobe\x00") and w.data[seg_body_start + 11] > 2)
+    {
+        try w.adobe_undefined.append(w.allocator, seg_body_start + 11);
+    }
     if (marker_byte >= 0xE0 and marker_byte <= 0xEF) {
         if (classifyAppSignature(marker_byte, w.data[seg_body_start..seg_end])) |code| {
             try addFinding(&w.report, w.allocator, .info, code, marker_offset, null);

@@ -231,6 +231,9 @@ pub const Walk = struct {
     skip_scans: std.ArrayList(u64) = .empty,
     // The FAILs those scans drew, all counted in nonblocking_fails.
     skip_fails: usize = 0,
+    // Offsets of Adobe APP14 ColorTransform bytes outside 0..2 (finding 77),
+    // judged after the walk, when the component count is known.
+    adobe_undefined: std.ArrayList(usize) = .empty,
 };
 
 /// The segment being handled: its marker and body bounds.

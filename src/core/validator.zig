@@ -71,6 +71,7 @@ pub fn validate(allocator: Allocator, data: []const u8) Allocator.Error!Validati
     errdefer w.report.deinit(allocator);
     defer w.dht_segments.deinit(allocator);
     defer w.skip_scans.deinit(allocator);
+    defer w.adobe_undefined.deinit(allocator);
     var pos: usize = 2;
 
     // ── Step 2: Walk markers ──────────────────────────────────

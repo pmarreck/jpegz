@@ -477,3 +477,37 @@ test "JFIF density units classify every byte only for the declared profile" {
 	}
 }
 
+test "an Adobe ColorTransform outside 0, 1, 2 is WARN 77 at the byte, with the component count" {
+    // validate ruling 2026-11-28: out of Adobe's definition (TN 5116), but
+    // decoders read any nonzero byte as the encoder's transform, so the
+    // stream still decodes deterministically. Defined values draw nothing.
+    const allocator = std.testing.allocator;
+    const Case = struct { data: []const u8, n: u8 };
+    for ([_]Case{
+        .{ .data = @embedFile("fixtures/rgb_8x8_p8_baseline.jpg"), .n = 3 },
+        .{ .data = @embedFile("fixtures/baseline_4x4_cmyk.jpg"), .n = 4 },
+    }) |c| {
+        const at = 17; // byte 11 of the APP14 body, which starts at 6
+        try std.testing.expectEqualStrings("Adobe\x00", c.data[6..12]);
+        for ([_]u8{ 0, 1, 2, 3, 0x80, 0xff }) |value| {
+            errdefer std.debug.print("{d} components, ColorTransform {d}\n", .{ c.n, value });
+            const data = try allocator.dupe(u8, c.data);
+            defer allocator.free(data);
+            data[at] = value;
+            var report = try jpegz.validate(allocator, data);
+            defer report.deinit(allocator);
+            var hits: usize = 0;
+            for (report.findings.items) |f| if (f.code == .adobe_color_transform_undefined) {
+                hits += 1;
+                try std.testing.expectEqual(jpegz.Severity.warn, f.severity);
+                try std.testing.expect(f.offset_is_exact);
+                try std.testing.expectEqual(@as(?u64, at), f.offset);
+                var buf: [160]u8 = undefined;
+                const want = try std.fmt.bufPrint(&buf, "Adobe APP14 ColorTransform={d} is outside 0, 1, 2 (Adobe TN 5116); with {d} components it is read as {s}", .{ value, c.n, if (c.n == 3) "YCbCr" else "YCCK" });
+                try std.testing.expectEqualStrings(want, f.detail.?);
+            };
+            try std.testing.expectEqual(@as(usize, if (value > 2) 1 else 0), hits);
+            try std.testing.expect(report.isValid());
+        }
+    }
+}
