@@ -1,0 +1,110 @@
+//! libjxlz finding codes and origins mapped to jpegz verdicts, codes and
+//! severities (split from facade_validation.zig).
+
+const std = @import("std");
+const libjxlz = @import("libjxlz");
+const with_jxl = @import("facade_validation.zig").with_jxl;
+const FindingCode = @import("facade_validation.zig").FindingCode;
+const MappedFinding = @import("facade_validation.zig").MappedFinding;
+
+pub fn jxlCode(raw: i32) ?FindingCode {
+    return switch (raw) {
+        1 => .jxl_invalid_signature,
+        2 => .jxl_truncated,
+        3 => .jxl_malformed,
+        4 => .jxl_unsupported_feature,
+        5 => .jxl_resource_limit,
+        6 => .jxl_out_of_memory,
+        7 => .jxl_invalid_argument,
+        8 => .jxl_unclassified_decoder_error,
+        9 => .jxl_nonzero_padding,
+        10 => .jxl_invalid_context_map,
+        11 => .jxl_invalid_ma_tree,
+        12 => .jxl_invalid_ans_state,
+        13 => .jxl_truncated_box_header,
+        14 => .jxl_invalid_ac_nonzero_count,
+        15 => .jxl_invalid_hybrid_uint_config,
+        16 => .jxl_invalid_histogram,
+		17 => .jxl_invalid_icc_symbol,
+		18 => .jxl_invalid_modular_transform,
+		19 => .jxl_trailing_data,
+        else => null,
+    };
+}
+
+/// libjxlz's per-finding origin (validate TERMINOLOGY A2-A4), mirrored so a
+/// build without JPEG XL still compiles. The test below fails to compile when
+/// libjxlz appends an origin this mapping does not classify. (A top-level
+/// check would analyze libjxlz's exported C API in every consumer.)
+pub const JxlOrigin = enum(i32) { none = 0, fail = 1, warn = 2, info = 3, known_defect = 4 };
+
+test "JxlOrigin mirrors libjxlz's origin enum exactly" {
+	comptime if (with_jxl) {
+		const leaf_fields = @typeInfo(libjxlz.ffi.decode.JxlValidationOrigin).@"enum".fields;
+		if (leaf_fields.len != @typeInfo(JxlOrigin).@"enum".fields.len)
+			@compileError("libjxlz changed JxlValidationOrigin; classify the new origin in mapJxlFindingWithOrigin");
+		for (leaf_fields, @typeInfo(JxlOrigin).@"enum".fields) |leaf, mine| {
+			if (leaf.value != mine.value) @compileError("libjxlz renumbered JxlValidationOrigin");
+		}
+	};
+}
+
+/// Maps a libjxlz finding by its origin, the class libjxlz assigns each code
+/// and detail (since libjxlz 2cf83070). FAIL is corrupt, WARN and INFO are
+/// valid, NONE marks tool reach (unsupported or inconclusive). A pairing
+/// libjxlz's own rule cannot produce, or a verdict that disagrees with the
+/// origin, is indeterminate, so version skew cannot manufacture a clean result.
+pub fn mapJxlFindingWithOrigin(raw_verdict: i32, raw_code: i32, raw_origin: i32) MappedFinding {
+	if (raw_verdict == 0 and raw_code == 0) {
+		return .{ .verdict = .valid, .code = null, .severity = .pass };
+	}
+	const code = jxlCode(raw_code) orelse
+		return .{ .verdict = .indeterminate, .code = null, .severity = .warn };
+	const inconsistent = MappedFinding{ .verdict = .indeterminate, .code = code, .severity = .warn };
+	const origin = std.enums.fromInt(JxlOrigin, raw_origin) orelse return inconsistent;
+	const plausible = switch (raw_code) {
+		1, 2, 3, 9...18 => origin == .fail,
+		4...8 => origin == .none,
+		19 => origin == .warn or origin == .info,
+		else => false,
+	};
+	if (!plausible) return inconsistent;
+	const mapped: MappedFinding = switch (origin) {
+		.fail => .{ .verdict = .corrupt, .code = code, .severity = .fail },
+		.warn => .{ .verdict = .valid, .code = code, .severity = .warn },
+		.info => .{ .verdict = .valid, .code = code, .severity = .info },
+		.known_defect => .{ .verdict = .known_defect, .code = code, .severity = .known_defect },
+		.none => if (raw_code == 4)
+			.{ .verdict = .unsupported, .code = code, .severity = .warn }
+		else
+			.{ .verdict = .indeterminate, .code = code, .severity = .warn },
+	};
+	const expected_raw_verdict: i32 = switch (mapped.verdict) {
+		.valid, .known_defect => 0,
+		.corrupt => 1,
+		.unsupported => 2,
+		.indeterminate => 3,
+	};
+	if (raw_verdict != expected_raw_verdict) return inconsistent;
+	return mapped;
+}
+
+/// The same mapping for a record without an origin, using the origin
+/// libjxlz's rule assigns the code (trailing data is taken as WARN).
+pub fn mapJxlFinding(raw_verdict: i32, raw_code: i32) MappedFinding {
+	const origin: JxlOrigin = switch (raw_code) {
+		1, 2, 3, 9...18 => .fail,
+		19 => .warn,
+		else => .none,
+	};
+	return mapJxlFindingWithOrigin(raw_verdict, raw_code, @intFromEnum(origin));
+}
+
+/// libjxlz's finding severity is a recoverability axis: WARNING means only
+/// that decoding continues. Nonzero padding (9) and a truncated box header
+/// (13) are likely damage with no known writer, so the owner's 2026-11-05
+/// rule (validate TERMINOLOGY A2) makes them FAIL class whatever the
+/// provider's recoverability says.
+pub fn jxlFailsRegardlessOfRecovery(raw_code: i32) bool {
+	return raw_code == 9 or raw_code == 13;
+}
