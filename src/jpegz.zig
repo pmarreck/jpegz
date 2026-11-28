@@ -210,8 +210,13 @@ pub const DecodeOptions = struct {
     /// `true` — tolerant decode. The cleanroom mirrors libjpeg-turbo's
     /// recovery behavior: truncated baseline scans yield partial
     /// pixels (the rest filled with solid gray from zero-coef IDCT
-    /// blocks). When a `findings_sink` is also attached, the
-    /// deviation is reported there as a warning or failure finding.
+    /// blocks). A scan whose header the decoder cannot use is skipped and
+    /// decoding continues (progressive Huffman, progressive arithmetic and
+    /// multi-scan sequential frames), with any refinement that depends on
+    /// it; libjpeg-turbo stops there instead. When a `findings_sink` is
+    /// also attached, the deviation is reported there as a warning or
+    /// failure finding: a skipped scan gets the validator's code and exact
+    /// offset for its header fault, a dependent skip INFO scan_not_judged.
     ///
     /// Pick `true` for thumbnail generators, image viewers, and
     /// best-effort format converters. Validation consumers should use

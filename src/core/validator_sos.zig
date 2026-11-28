@@ -7,6 +7,7 @@ const huffman = @import("../decode/huffman.zig");
 const baseline = @import("../decode/baseline.zig");
 const jpeg_markers = @import("../decode/jpeg_markers.zig");
 const jpegls = @import("../decode/jpegls.zig");
+const sf = @import("../decode/scan_fault.zig");
 const types = @import("../jpegz.zig");
 
 const Severity = errors.Severity;
@@ -85,7 +86,7 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
                     // No K.3 fallback applies to progressive scans, so report
                     // now; the FAIL also spares a redundant decode-through 51.
                     w.first_missing_table = seg_body_start + 2 + 2 * sj;
-                    try addExactFinding(&w.report, w.allocator, .huffman_tables_missing, w.first_missing_table.?, "scan names a Huffman table that no DHT segment defines");
+                    try addExactFinding(&w.report, w.allocator, .huffman_tables_missing, w.first_missing_table.?, sf.text.table_missing);
                     break;
                 }
             }
@@ -97,11 +98,11 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
     if (w.seen_sof and !sequential_scan and w.report.variant != .jpegls and seg_body_start < seg_end) {
         const ns = w.data[seg_body_start];
         if (ns == 0 or ns > 4 or (w.sof_component_count != 0 and ns > w.sof_component_count)) {
-            try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start, "SOS Ns must be 1..4 and cannot exceed SOF Nf");
+            try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start, sf.text.ns_invalid);
         } else if (seg_len != 6 + @as(usize, ns) * 2) {
             // T.81 B.2.3 on every T.81 path, as for sequential Huffman below
             // (libjpeg get_sos: JERR_BAD_LENGTH). The decoders reject it too.
-            try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, "SOS length must equal 6 + 2*Ns (T.81 B.2.3)");
+            try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, sf.text.length_invalid);
         }
     }
     // Finding 75 (validate, 2026-11-22): an SOS Td/Ta outside T.81
@@ -120,10 +121,7 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             const ta_bad = !lossless and ta > 3;
             var dbuf: [112]u8 = undefined;
             if (td_bad or ta_bad) {
-                const detail = (if (td_bad and ta_bad)
-                    std.fmt.bufPrint(&dbuf, "SOS component {d}: td={d} and ta={d} name no table destination (T.81 Table B.3: 0..3)", .{ w.data[at - 1], td, ta })
-                else
-                    std.fmt.bufPrint(&dbuf, "SOS component {d}: {s}={d} names no table destination (T.81 Table B.3: 0..3)", .{ w.data[at - 1], if (td_bad) "td" else "ta", if (td_bad) td else ta })) catch "SOS Td/Ta outside T.81 Table B.3";
+                const detail = sf.selectorDetail(&dbuf, w.data[at - 1], td, ta, td_bad, ta_bad);
                 try addExactFinding(&w.report, w.allocator, .sos_table_selector_invalid, at, detail);
             } else if (w.report.variant == .baseline_huffman and
                 ((td >= 2 and w.dht_defined[0][td]) or (ta >= 2 and w.dht_defined[1][ta])))
@@ -139,14 +137,14 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
     const sequential_huffman = w.report.variant == .baseline_huffman or w.report.variant == .extended_huffman;
     if (w.seen_sof and sequential_huffman) {
         if (seg_body_start == seg_end or seg_len < 6) {
-            try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, "sequential SOS length must equal 6 + 2*Ns");
+            try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, sf.text.seq_length_invalid);
         } else {
             const ns = w.data[seg_body_start];
             if (ns == 0 or ns > 4 or (w.sof_component_count != 0 and ns > w.sof_component_count)) {
-                try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start, "sequential SOS Ns must be 1..4 and cannot exceed SOF Nf");
+                try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start, sf.text.seq_ns_invalid);
             }
             if (seg_len != 6 + @as(usize, ns) * 2) {
-                try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, "sequential SOS length must equal 6 + 2*Ns");
+                try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, sf.text.seq_length_invalid);
             }
         }
     }
@@ -168,11 +166,11 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             // Finding 70's frame resolves its one exact scan by position.
             const by_position = w.sof_k_id_one and baseline.isKIdOneScan(w.data[seg_body_start..seg_end]);
             if (check_duplicates and selected[cs] and !by_position) {
-                try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start + 1 + 2 * cj, "SOS repeats a component selector Cs");
+                try addExactFinding(&w.report, w.allocator, .sos_component_mismatch, seg_body_start + 1 + 2 * cj, sf.text.cs_repeated);
             }
             selected[cs] = true;
             if (!w.sof_comp_ids[cs]) {
-                try addFinding(&w.report, w.allocator, .fail, .sos_component_mismatch, seg_body_start + 1 + 2 * cj, "SOS component selector Cs not declared in SOF");
+                try addFinding(&w.report, w.allocator, .fail, .sos_component_mismatch, seg_body_start + 1 + 2 * cj, sf.text.cs_undeclared);
             }
         }
         // T.81 B.2.3: an interleaved scan (Ns > 1) has at most 10 data
@@ -231,7 +229,7 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
                     // have Se in Ss..63.
                     const bad = ss > 63 or se > 63 or ah > 13 or al > 13 or
                         (ss == 0 and se != 0) or (ss != 0 and se < ss);
-                    if (bad) try addFinding(&w.report, w.allocator, .fail, .progressive_scan_invalid, spec_off, "progressive SOS spectral/approximation parameters violate T.81 §G");
+                    if (bad) try addFinding(&w.report, w.allocator, .fail, .progressive_scan_invalid, spec_off, sf.text.spectral_invalid);
                     // Validate rulings I: judged against earlier scans
                     // (T.81 G.1.1.1.1 and G.1.1.1.2), one record per scan
                     // at the first violation. An AC scan needs the
@@ -243,14 +241,12 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
                     const refine_bad = !bad and ah != 0 and al + 1 != ah;
                     const ac_ns_bad = !bad and !refine_bad and ss != 0 and ns2 != 1;
                     if (refine_bad) {
-                        const detail = try std.fmt.allocPrint(w.allocator, "refinement scan has Ah={d} and Al={d}; Al must be Ah - 1 (T.81 G.1.1.1.1)", .{ ah, al });
-                        defer w.allocator.free(detail);
-                        try addExactFinding(&w.report, w.allocator, .progressive_scan_invalid, spec_off + 2, detail);
+                        var rbuf: [112]u8 = undefined;
+                        try addExactFinding(&w.report, w.allocator, .progressive_scan_invalid, spec_off + 2, sf.refineDetail(&rbuf, ah, al));
                     }
                     if (ac_ns_bad) {
-                        const detail = try std.fmt.allocPrint(w.allocator, "AC scan (Ss={d}) has Ns={d}; AC scans code one component (T.81 G.1.1.1.1)", .{ ss, ns2 });
-                        defer w.allocator.free(detail);
-                        try addExactFinding(&w.report, w.allocator, .progressive_scan_invalid, seg_body_start, detail);
+                        var abuf: [112]u8 = undefined;
+                        try addExactFinding(&w.report, w.allocator, .progressive_scan_invalid, seg_body_start, sf.acNsDetail(&abuf, ss, ns2));
                     }
                     const scan_bad = bad or refine_bad or ac_ns_bad;
                     if (scan_bad) w.history_known = false;

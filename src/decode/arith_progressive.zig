@@ -8,6 +8,7 @@ const arith_coder = @import("arith_coder.zig");
 const baseline = @import("baseline.zig");
 const progressive = @import("progressive.zig");
 const skip = @import("progressive_skip.zig");
+const scan_fault = @import("scan_fault.zig");
 const findings_mod = @import("findings.zig");
 const Error = @import("arith_decode.zig").Error;
 const DecodeOptions = @import("arith_decode.zig").DecodeOptions;
@@ -104,7 +105,17 @@ pub fn decodeArithProgressive(allocator: Allocator, data: []const u8, options: D
                 if (!seen_sof) return error.InvalidMarker;
                 const sos_at = pos - 2;
                 if (skipper.skipListed(data, sos_at, &pos, &frame.?)) continue;
-                const scan = try progressive.parseSos(data, pos, &frame.?);
+                const scan = progressive.parseSos(data, pos, &frame.?) catch |err| {
+                    // Tolerant decoding records the header fault and keeps
+                    // going past the scan (owner, 2026-11-28).
+                    if (err == error.InvalidMarker and options.lenient) {
+                        if (scan_fault.diagnose(data, pos, &frame.?, .progressive)) |fault| {
+                            try skipper.skipInvalid(data, &pos, &frame.?, &fault, options.findings_sink);
+                            continue;
+                        }
+                    }
+                    return err;
+                };
                 pos += progressive.parseSegmentLength(data, pos);
                 if (try skipper.skipRefinement(data, sos_at, &pos, &scan, options.findings_sink)) continue;
                 // DAC overrides apply scan-wide; copy them onto the

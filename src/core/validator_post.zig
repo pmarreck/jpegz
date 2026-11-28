@@ -326,7 +326,7 @@ pub fn finish(w: *Walk) Allocator.Error!void {
                 try addFinding(&w.report, w.allocator, .fail, .huffman_tables_missing, w.first_sos_offset, "no DHT segment, and the scans do not decode completely with the T.81 Annex K.3 tables");
             }
         } else if (w.first_missing_table) |offset| {
-            try addExactFinding(&w.report, w.allocator, .huffman_tables_missing, offset, "scan names a Huffman table that no DHT segment defines");
+            try addExactFinding(&w.report, w.allocator, .huffman_tables_missing, offset, @import("../decode/scan_fault.zig").text.table_missing);
         }
     }
 }

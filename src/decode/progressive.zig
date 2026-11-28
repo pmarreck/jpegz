@@ -42,6 +42,7 @@ const jpeg_markers = @import("jpeg_markers.zig");
 // Parts of this decoder live in sibling files (see Layout above).
 const decodeOneScan = @import("progressive_scan.zig").decodeOneScan;
 const skip = @import("progressive_skip.zig");
+const scan_fault = @import("scan_fault.zig");
 pub const CoefDump = @import("progressive_dump.zig").CoefDump;
 pub const decodeAndDumpCoefs = @import("progressive_dump.zig").decodeAndDumpCoefs;
 pub const assembleProgressiveGeneric = @import("progressive_assemble.zig").assembleProgressiveGeneric;
@@ -230,10 +231,20 @@ pub fn decodeWithOptions(
                 if (!seen_sof) return error.InvalidMarker;
                 const sos_at = pos - 2;
                 if (skipper.skipListed(data, sos_at, &pos, &frame.?)) continue;
-                const scan = try parseSos(data, pos, &frame.?);
+                const scan = parseSos(data, pos, &frame.?) catch |err| {
+                    // Tolerant decoding records the header fault and keeps
+                    // going past the scan (owner, 2026-11-28).
+                    if (err == error.InvalidMarker and options.lenient) {
+                        if (scan_fault.diagnose(data, pos, &frame.?, .progressive)) |fault| {
+                            try skipper.skipInvalid(data, &pos, &frame.?, &fault, options.findings_sink);
+                            continue;
+                        }
+                    }
+                    return err;
+                };
                 pos += parseSegmentLength(data, pos);
                 if (try skipper.skipRefinement(data, sos_at, &pos, &scan, options.findings_sink)) continue;
-                if (try skipper.skipTableless(data, sos_at, &pos, &scan, &frame.?, &dc_tables, &ac_tables, options.findings_sink)) continue;
+                if (try skipper.skipTableless(data, sos_at, &pos, &scan, &frame.?, &dc_tables, &ac_tables, options.lenient, options.findings_sink)) continue;
                 // Decode this scan into coefficient buffers; return the
                 // byte position past the entropy data (just before the
                 // next marker's 0xFF).

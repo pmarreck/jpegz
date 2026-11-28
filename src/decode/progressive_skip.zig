@@ -12,13 +12,21 @@
 
 const std = @import("std");
 const FindingsSink = @import("findings.zig").FindingsSink;
+const sf = @import("scan_fault.zig");
 
 /// One progressive decode's scan skipping. `list` holds the SOS marker
-/// offsets of scans the validator already reported invalid; an empty list
-/// (every decode except validation's) changes nothing.
+/// offsets of scans the validator already reported invalid. A tolerant
+/// (lenient) decode also skips a scan whose header it cannot use
+/// (`skipInvalid`). A strict decode with an empty list changes nothing.
 pub const Skipper = struct {
     list: []const u64,
     unknown: Unknown = .{},
+    /// A scan was skipped, so later refinements are checked against
+    /// `unknown`.
+    skipped_any: bool = false,
+    /// A plain tolerant decode reported the first scan naming an undefined
+    /// Huffman table (finding 69); later ones are not judged.
+    reported_missing: bool = false,
     /// Why a skipped scan left every coefficient unknown, when one did.
     lost: ?Lost = null,
 
@@ -41,12 +49,24 @@ pub const Skipper = struct {
     /// `pos.*` moves to the marker that ends its entropy data.
     pub fn skipListed(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, frame: anytype) bool {
         if (!listed(self.list, sos_at)) return false;
+        self.skipScan(data, pos, frame);
+        return true;
+    }
+
+    /// Tolerant decodes, when the header at `pos.*` fails to parse: record
+    /// `fault` (the walker's finding for it) and skip the scan as if listed.
+    pub fn skipInvalid(self: *Skipper, data: []const u8, pos: *usize, frame: anytype, fault: *const sf.Fault, sink: ?*FindingsSink) !void {
+        try sf.emit(sink, fault);
+        self.skipScan(data, pos, frame);
+    }
+
+    fn skipScan(self: *Skipper, data: []const u8, pos: *usize, frame: anytype) void {
         if (bandOf(data, pos.*, frame)) |b| self.unknown.mark(b.comps[0..b.n], b.ss, b.se) else {
             self.unknown.markAll();
             if (self.lost == null) self.lost = if (lengthMismatch(data, pos.*)) .length else .unlocated;
         }
+        self.skipped_any = true;
         pos.* = entropyEnd(data, headerEnd(data, pos.*));
-        return true;
     }
 
     /// After a scan's header is parsed and `pos.*` is past it: true when
@@ -55,7 +75,7 @@ pub const Skipper = struct {
     /// skipped refinement can leave coefficients newly nonzero), and
     /// `pos.*` moves past its entropy data.
     pub fn skipRefinement(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, sink: ?*FindingsSink) !bool {
-        if (self.list.len == 0) return false;
+        if (!self.skipped_any) return false;
         const comps = scan.comp_indices[0..scan.num_components];
         if (!self.unknown.refinesUnknown(comps, scan.ss, scan.se, scan.ah)) return false;
         const detail = if (self.lost) |lost| lost.detail() else "scan not judged: it refines coefficients that a skipped scan sets";
@@ -66,8 +86,22 @@ pub const Skipper = struct {
     /// Huffman frames, after the header is parsed: true when the scan names
     /// a table no DHT has defined. The marker walk reports only the first
     /// such scan (one root cause, one record); a later one is not judged.
-    pub fn skipTableless(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, frame: anytype, dc_tables: anytype, ac_tables: anytype, sink: ?*FindingsSink) !bool {
-        if (self.list.len == 0 or tablesDefined(scan, frame, dc_tables, ac_tables)) return false;
+    /// In a plain tolerant decode (no list) this decoder reports that first
+    /// scan itself. A strict decode keeps failing on it.
+    pub fn skipTableless(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, frame: anytype, dc_tables: anytype, ac_tables: anytype, lenient: bool, sink: ?*FindingsSink) !bool {
+        const missing = firstMissing(scan, frame, dc_tables, ac_tables) orelse return false;
+        if (self.list.len == 0) {
+            if (!lenient) return false;
+            if (!self.reported_missing) {
+                self.reported_missing = true;
+                // Td/Ta of the scan's component `missing`: after FF DA, Ls, Ns, Cs.
+                if (sink) |s| try s.emitExact(.fail, .huffman_tables_missing, sos_at + 6 + 2 * missing, sf.text.table_missing);
+                self.unknown.mark(scan.comp_indices[0..scan.num_components], scan.ss, scan.se);
+                self.skipped_any = true;
+                pos.* = entropyEnd(data, pos.*);
+                return true;
+            }
+        }
         try self.skipUnjudged(data, sos_at, pos, scan, sink, "scan not judged: it names a Huffman table that no DHT segment defines, after the first such scan");
         return true;
     }
@@ -78,21 +112,23 @@ pub const Skipper = struct {
     fn skipUnjudged(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, sink: ?*FindingsSink, detail: []const u8) !void {
         if (sink) |s| try s.emitExact(.info, .scan_not_judged, sos_at, detail);
         self.unknown.mark(scan.comp_indices[0..scan.num_components], scan.ss, scan.se);
+        self.skipped_any = true;
         pos.* = entropyEnd(data, pos.*);
     }
 };
 
-/// True when every Huffman table the scan decodes with is defined: Td for a
-/// DC first scan, Ta for an AC scan, none for a DC refinement. The header
-/// parse has already bounded the selectors it uses to 0..3.
-pub fn tablesDefined(scan: anytype, frame: anytype, dc_tables: anytype, ac_tables: anytype) bool {
-    if (scan.ss == 0 and scan.ah != 0) return true;
-    for (scan.comp_indices[0..scan.num_components]) |ci| {
+/// The first of the scan's components whose Huffman table no DHT has
+/// defined (Td for a DC first scan, Ta for an AC scan; a DC refinement uses
+/// none), as its index in the scan. The header parse has already bounded
+/// the selectors it uses to 0..3.
+pub fn firstMissing(scan: anytype, frame: anytype, dc_tables: anytype, ac_tables: anytype) ?usize {
+    if (scan.ss == 0 and scan.ah != 0) return null;
+    for (scan.comp_indices[0..scan.num_components], 0..) |ci, j| {
         const c = frame.components[ci];
         const defined = if (scan.ss == 0) dc_tables[c.dc_table] != null else ac_tables[c.ac_table] != null;
-        if (!defined) return false;
+        if (!defined) return j;
     }
-    return true;
+    return null;
 }
 
 /// True when the SOS length field at `pos` locates a valid Ns but is not

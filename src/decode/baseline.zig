@@ -56,6 +56,7 @@ pub const isKIdOneScan = @import("baseline_markers.zig").isKIdOneScan;
 const ScanTables = @import("baseline_entropy.zig").ScanTables;
 const decodeScanT = @import("baseline_scan.zig").decodeScanT;
 const skip = @import("progressive_skip.zig");
+const scan_fault = @import("scan_fault.zig");
 pub const transformBlockToPlane = @import("baseline_output.zig").transformBlockToPlane;
 pub const assembleOutputT = @import("baseline_output.zig").assembleOutputT;
 pub const assembleOutput = @import("baseline_output.zig").assembleOutput;
@@ -413,7 +414,19 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
                     pos = skip.entropyEnd(data, skip.headerEnd(data, pos));
                     continue;
                 }
-                const scan = try parseSos(data, pos, &frame.?);
+                const scan = parseSos(data, pos, &frame.?) catch |err| {
+                    // Tolerant decoding records the header fault and keeps
+                    // going past the scan (owner, 2026-11-28).
+                    if (err == error.InvalidMarker and options.lenient) {
+                        if (scan_fault.diagnose(data, pos, &frame.?, .sequential)) |fault| {
+                            try scan_fault.emit(options.findings_sink, &fault);
+                            skipped_first = true;
+                            pos = skip.entropyEnd(data, skip.headerEnd(data, pos));
+                            continue;
+                        }
+                    }
+                    return err;
+                };
                 pos += parseSegmentLength(data, pos);
                 // 12-bit grayscale (A1 Part A) and 12-bit RGB (A1 Part B) take
                 // the u16-sample instantiation; the SOF gate above admits no

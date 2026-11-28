@@ -4,8 +4,8 @@
 //! the header fault; the codec check skips that scan and judges the rest. A
 //! later AC refinement of coefficients the skipped scan sets cannot be
 //! decoded in step (its bit count depends on them), so it is skipped too and
-//! reported as not judged (INFO 76 scan_not_judged). Plain decodes keep failing
-//! at the scan.
+//! reported as not judged (INFO 76 scan_not_judged). Strict decodes keep
+//! failing at the scan; tolerant ones skip it too (validate_tolerant_decode.zig).
 
 const std = @import("std");
 const jpegz = @import("jpegz");
@@ -108,9 +108,9 @@ test "an invalid progressive scan header is recorded, the scan skipped, and the 
         try expectFinding(both_report, fx.pin_code, .fail, fx.pin_at);
         try expectNotJudged(both_report, &.{ sos[5], sos[9] }, refines_skipped);
 
-        // A plain decode still stops at the invalid scan.
+        // A strict decode still stops at the invalid scan; tolerant decoding
+        // skips it too (validate_tolerant_decode.zig).
         try std.testing.expectError(error.InvalidMarker, jpegz.decode(allocator, bad_header));
-        try std.testing.expectError(error.InvalidMarker, jpegz.decodeWithOptions(allocator, bad_header, .{ .lenient = true }));
     }
 }
 

@@ -19,6 +19,7 @@ const FrameInfo = @import("baseline.zig").FrameInfo;
 const Error = @import("baseline.zig").Error;
 const DecodeOptions = @import("baseline.zig").DecodeOptions;
 const skip = @import("progressive_skip.zig");
+const scan_fault = @import("scan_fault.zig");
 
 /// Find the next marker code the way libjpeg's next_marker does (T.81
 /// §B.1.1.2, markers are self-synchronizing): report and skip extraneous
@@ -121,7 +122,19 @@ pub fn walkToNextScan(
                     pos.* = skip.entropyEnd(data, skip.headerEnd(data, pos.*));
                     continue;
                 }
-                const scan = try parseSos(data, pos.*, frame);
+                const scan = parseSos(data, pos.*, frame) catch |err| {
+                    // Tolerant decoding records the header fault and keeps
+                    // going past the scan (owner, 2026-11-28).
+                    if (err == error.InvalidMarker and options.lenient) {
+                        if (scan_fault.diagnose(data, pos.*, frame, .sequential)) |fault| {
+                            try scan_fault.emit(options.findings_sink, &fault);
+                            skipped.* = true;
+                            pos.* = skip.entropyEnd(data, skip.headerEnd(data, pos.*));
+                            continue;
+                        }
+                    }
+                    return err;
+                };
                 pos.* += parseSegmentLength(data, pos.*);
                 return scan;
             },
