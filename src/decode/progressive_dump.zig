@@ -142,7 +142,9 @@ pub fn decodeAndDumpCoefs(allocator: Allocator, data: []const u8) Error!CoefDump
                 if (!seen_sof) return error.InvalidMarker;
                 const scan = try parseSos(data, pos, &frame.?);
                 pos += parseSegmentLength(data, pos);
-                pos = try decodeOneScan(data, pos, &frame.?, &dc_tables, &ac_tables, &coefs, &blocks_w, &blocks_h, max_h, max_v, &scan, restart_interval, .{});
+                // A strict decode: nothing is ever abandoned.
+                var abandoned = false;
+                pos = try decodeOneScan(data, pos, &frame.?, &dc_tables, &ac_tables, &coefs, &blocks_w, &blocks_h, max_h, max_v, &scan, restart_interval, .{}, &abandoned);
             },
             0x01, 0xD0...0xD7 => continue,
             else => pos += parseSegmentLength(data, pos),

@@ -113,15 +113,25 @@ test "progressive DC illegal categories remain errors after marker lookahead" {
 				[_]u8{ 0xff, 0xc4, 0, 20, 0x10, 1 } ++ ([_]u8{0} ** 15) ++ [_]u8{0} ++
 				[_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 0, 0, 0x5f, 0xff, 0xda, 0, 8, 1, 1, 0, 1, 63, 0, 0x3f, 0xff, 0xd9 };
 			for ([_]bool{ false, true }) |lenient| {
-				if (jpegz.decodeWithOptions(allocator, &data, .{ .lenient = lenient })) |image| {
+				var sink = jpegz.FindingsSink.init(allocator);
+				defer sink.deinit();
+				if (jpegz.decodeWithOptions(allocator, &data, .{ .lenient = lenient, .findings_sink = &sink })) |image| {
 					var decoded = image;
 					defer decoded.deinit(allocator);
-					try std.testing.expect(valid);
-					var oracle = try jpegz.internal.wrapperDecode(allocator, &data);
-					defer oracle.deinit(allocator);
-					try std.testing.expectEqualSlices(u8, oracle.pixels, decoded.pixels);
+					if (valid) {
+						var oracle = try jpegz.internal.wrapperDecode(allocator, &data);
+						defer oracle.deinit(allocator);
+						try std.testing.expectEqualSlices(u8, oracle.pixels, decoded.pixels);
+					} else {
+						// Tolerant decoding records the fault and keeps going
+						// (owner, 2026-11-28); strict decoding fails below.
+						try std.testing.expect(lenient);
+						var recorded = false;
+						for (sink.items()) |f| recorded = recorded or (f.severity == .fail and f.code == .dct_coefficient_overflow);
+						try std.testing.expect(recorded);
+					}
 				} else |err| {
-					try std.testing.expect(!valid);
+					try std.testing.expect(!valid and !lenient);
 					try std.testing.expectEqual(error.BackendError, err);
 				}
 			}
@@ -212,11 +222,15 @@ test "progressive refinement rejects illegal decoded sizes even after marker loo
 			defer report.deinit(allocator);
 			try std.testing.expectEqual(valid, report.isValid());
 			if (!valid) {
-				if (jpegz.decodeWithOptions(allocator, data, .{ .lenient = true })) |image| {
-					var accepted = image;
-					accepted.deinit(allocator);
-					return error.ExpectedDecodeFailure;
-				} else |err| try std.testing.expectEqual(error.BackendError, err);
+				// Tolerant decoding records the illegal size and keeps going
+				// (owner, 2026-11-28).
+				var sink = jpegz.FindingsSink.init(allocator);
+				defer sink.deinit();
+				var tolerated = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = &sink });
+				defer tolerated.deinit(allocator);
+				var recorded = false;
+				for (sink.items()) |f| recorded = recorded or (f.severity == .fail and f.code == .entropy_decode_invalid);
+				try std.testing.expect(recorded);
 			}
 		}
 	}

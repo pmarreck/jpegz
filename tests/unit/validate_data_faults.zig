@@ -341,12 +341,15 @@ test "progressive Huffman data faults are typed: 74, 58, 8, 57 and truncated_str
 	const rgb = @embedFile("fixtures/progressive_8x8_rgb.jpg");
 	const dri = @embedFile("fixtures/progressive_32x32_gray_dri.jpg");
 	// Single-byte mutations of libjpeg-turbo files, found by search.
-	const Case = struct { data: []const u8, at: usize, mask: u8, code: jpegz.FindingCode, offset: u64, exact: bool, detail: []const u8 };
+	// `repeats`: the damage is in a table, so every restart interval that
+	// uses it faults; validation reports each (owner, 2026-11-28: parse past
+	// what can be parsed past), the first at `offset`.
+	const Case = struct { data: []const u8, at: usize, mask: u8, code: jpegz.FindingCode, offset: u64, exact: bool, detail: []const u8, repeats: bool = false };
 	for ([_]Case{
 		.{ .data = rgb, .at = 236, .mask = 0x40, .code = .entropy_decode_invalid, .offset = 236, .exact = true, .detail = "DC Huffman code matches no table entry" },
 		.{ .data = rgb, .at = 392, .mask = 0x02, .code = .entropy_decode_invalid, .offset = 403, .exact = true, .detail = "AC refinement symbol of size 2, not 1 (T.81 G.1.2.3)" },
 		.{ .data = rgb, .at = 260, .mask = 0x10, .code = .entropy_decode_invalid, .offset = 272, .exact = false, .detail = "scan end: EOB run continues past the scan's last block" },
-		.{ .data = dri, .at = 179, .mask = 0x20, .code = .entropy_decode_invalid, .offset = 193, .exact = true, .detail = "AC zero run past Se=5" },
+		.{ .data = dri, .at = 179, .mask = 0x20, .code = .entropy_decode_invalid, .offset = 193, .exact = true, .detail = "AC zero run past Se=5", .repeats = true },
 		.{ .data = dri, .at = 180, .mask = 0x10, .code = .entropy_decode_invalid, .offset = 203, .exact = false, .detail = "restart interval end: EOB run continues past its last block" },
 	}) |case| {
 		const data = try allocator.dupe(u8, case.data);
@@ -358,11 +361,11 @@ test "progressive Huffman data faults are typed: 74, 58, 8, 57 and truncated_str
 		var hits: usize = 0;
 		for (report.findings.items) |f| {
 			if (f.code != case.code or !std.mem.eql(u8, f.detail orelse "", case.detail)) continue;
-			hits += 1;
 			try std.testing.expect(f.severity == .fail and f.offset_is_exact == case.exact);
-			try std.testing.expectEqual(@as(?u64, case.offset), f.offset);
+			if (hits == 0) try std.testing.expectEqual(@as(?u64, case.offset), f.offset);
+			hits += 1;
 		}
-		try std.testing.expectEqual(@as(usize, 1), hits);
+		if (case.repeats) try std.testing.expect(hits > 1) else try std.testing.expectEqual(@as(usize, 1), hits);
 	}
 	{
 		// The DHT symbol at 179 becomes 0x0B, size 11, past 10 (rulings G);
@@ -374,7 +377,7 @@ test "progressive Huffman data faults are typed: 74, 58, 8, 57 and truncated_str
 		var sink = jpegz.FindingsSink.init(allocator);
 		defer sink.deinit();
 		decodeFindings(allocator, data, &sink);
-		try expectOneExact(sink.items(), .dct_coefficient_overflow, 193, "AC coefficient category 11 exceeds 10 for 8-bit samples (T.81 F.1.2.2)");
+		try h1.expectFirstExact(sink.items(), .dct_coefficient_overflow, 193, "AC coefficient category 11 exceeds 10 for 8-bit samples (T.81 F.1.2.2)");
 	}
 	// Constructed boundary cases on the first scan of the RGB file.
 	const sos = findMarker(rgb, 0xda).?;

@@ -178,6 +178,24 @@ pub fn expectOneExact(items: []const jpegz.Finding, code: jpegz.FindingCode, off
 	try std.testing.expectEqual(@as(usize, 1), hits);
 }
 
+/// For damage in a table that every restart interval uses: the first finding
+/// of `code` is at `offset` with `detail`, and the later intervals report it
+/// too, each an exact FAIL (tolerant decoding resumes at every restart).
+pub fn expectFirstExact(items: []const jpegz.Finding, code: jpegz.FindingCode, offset: usize, detail: []const u8) !void {
+	errdefer for (items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+	var hits: usize = 0;
+	for (items) |f| {
+		if (f.code != code) continue;
+		try std.testing.expect(f.severity == .fail and f.offset_is_exact);
+		if (hits == 0) {
+			try std.testing.expectEqual(@as(?u64, offset), f.offset);
+			try std.testing.expectEqualStrings(detail, f.detail.?);
+		}
+		hits += 1;
+	}
+	try std.testing.expect(hits > 1);
+}
+
 /// The decode API's findings for `data`, decoded leniently.
 pub fn decodeFindings(allocator: std.mem.Allocator, data: []const u8, sink: *jpegz.FindingsSink) void {
 	if (jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = sink })) |image| {

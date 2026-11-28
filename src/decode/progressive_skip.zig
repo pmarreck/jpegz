@@ -21,6 +21,8 @@ const sf = @import("scan_fault.zig");
 pub const Skipper = struct {
     list: []const u64,
     unknown: Unknown = .{},
+    /// The part of `unknown` that scans abandoned after a fault left.
+    cut: Unknown = .{},
     /// A scan was skipped, so later refinements are checked against
     /// `unknown`.
     skipped_any: bool = false,
@@ -74,11 +76,25 @@ pub const Skipper = struct {
     /// not judged (INFO at its SOS marker), its band becomes unknown (a
     /// skipped refinement can leave coefficients newly nonzero), and
     /// `pos.*` moves past its entropy data.
+    /// A tolerant decode abandoned part of `scan` after a fault: what it
+    /// sets is unknown to later refinements, as for a skipped scan.
+    pub fn markAbandoned(self: *Skipper, scan: anytype) void {
+        const comps = scan.comp_indices[0..scan.num_components];
+        self.unknown.mark(comps, scan.ss, scan.se);
+        self.cut.mark(comps, scan.ss, scan.se);
+        self.skipped_any = true;
+    }
+
     pub fn skipRefinement(self: *Skipper, data: []const u8, sos_at: usize, pos: *usize, scan: anytype, sink: ?*FindingsSink) !bool {
         if (!self.skipped_any) return false;
         const comps = scan.comp_indices[0..scan.num_components];
         if (!self.unknown.refinesUnknown(comps, scan.ss, scan.se, scan.ah)) return false;
-        const detail = if (self.lost) |lost| lost.detail() else "scan not judged: it refines coefficients that a skipped scan sets";
+        const detail = if (self.lost) |lost|
+            lost.detail()
+        else if (self.cut.refinesUnknown(comps, scan.ss, scan.se, scan.ah))
+            "scan not judged: it refines coefficients that a scan abandoned after a fault leaves incomplete"
+        else
+            "scan not judged: it refines coefficients that a skipped scan sets";
         try self.skipUnjudged(data, sos_at, pos, scan, sink, detail);
         return true;
     }

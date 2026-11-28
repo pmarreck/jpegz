@@ -138,17 +138,56 @@ pub const ScanRecovery = struct {
     /// File offset of the scan's `br.data[0]`.
     base: usize = 0,
     truncated: bool = false,
+    /// A fault abandoned the rest of the restart interval (owner,
+    /// 2026-11-28); `truncated` is set too, so its blocks are left alone.
+    abandoned: bool = false,
+    /// Any interval of the scan was abandoned.
+    abandoned_any: bool = false,
+    /// The fault being handled already has its typed FAIL.
+    faulted: bool = false,
 
     /// An exact FAIL at `byte_pos` within the scan data (validate rulings
     /// 2026-11-22: 74 for a code with no valid decode, 58 for a category past
     /// the precision bound, both at the code's first byte).
-    pub fn fault(self: *const ScanRecovery, code: errors.FindingCode, byte_pos: usize, comptime fmt: []const u8, args: anytype) Error!void {
+    pub fn fault(self: *ScanRecovery, code: errors.FindingCode, byte_pos: usize, comptime fmt: []const u8, args: anytype) Error!void {
+        self.faulted = true;
         const s = self.options.findings_sink orelse return;
         var buf: [128]u8 = undefined;
         const detail = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..0];
         s.emitExact(.fail, code, @intCast(self.base + byte_pos), detail) catch return error.OutOfMemory;
     }
 };
+
+/// Tolerant decoding, after a block decoder failed with `err`: abandon the
+/// rest of the restart interval (or of the scan, without restarts) and
+/// resume at the next marker. A fault without its own typed FAIL (a value
+/// past 16 bits) records a generic one, so no fault goes unreported. False
+/// for a strict decode or another error, which then propagates.
+fn abandon(recovery: *ScanRecovery, br: *bitstream.BitReader, err: Error) Error!bool {
+    if (!recovery.options.lenient or err != error.BackendError) return false;
+    if (!recovery.faulted) if (recovery.options.findings_sink) |s| {
+        s.emit(.fail, .huffman_table_corrupt, @intCast(recovery.base + br.byte_pos), "progressive entropy data decodes to a value past 16 bits") catch return error.OutOfMemory;
+    };
+    recovery.faulted = false;
+    br.abandonToMarker();
+    recovery.abandoned = true;
+    recovery.abandoned_any = true;
+    recovery.truncated = true;
+    return true;
+}
+
+/// A restart boundary. After an abandoned interval the reader is at the
+/// next marker: an RST resynchronizes as usual; any other marker ends the
+/// scan, so its remaining intervals stay abandoned.
+fn restartBoundary(br: *bitstream.BitReader, base: usize, prev_dc: *[3]i16, eob_run: *u32, expected_rst: *u8, recovery: *ScanRecovery) Error!void {
+    if (recovery.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+        expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+        return;
+    }
+    try handleRestart(br, base, prev_dc, eob_run, expected_rst, recovery);
+    recovery.truncated = false;
+    recovery.abandoned = false;
+}
 
 /// Record one recovery warning per damaged restart interval (or scan without
 /// restarts), using libjpeg's premature-end diagnostic text.
@@ -179,8 +218,12 @@ pub fn decodeOneScan(
     scan: *const ScanInfo,
     restart_interval: u16,
     options: DecodeOptions,
+    /// Set when a fault abandoned part of the scan, so its band is unknown
+    /// to later refinements.
+    abandoned: *bool,
 ) Error!usize {
     var recovery: ScanRecovery = .{ .options = options, .base = entropy_start };
+    defer abandoned.* = recovery.abandoned_any;
     var br = bitstream.BitReader.init(data[entropy_start..]);
     var prev_dc: [3]i16 = .{ 0, 0, 0 };
     var eob_run: u32 = 0;
@@ -208,8 +251,7 @@ pub fn decodeOneScan(
             var mx: u32 = 0;
             while (mx < mcu_cols) : (mx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    try handleRestart(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
-                    recovery.truncated = false;
+                    try restartBoundary(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
                     units_since_rst = 0;
                 }
                 var ci: usize = 0;
@@ -228,7 +270,7 @@ pub fn decodeOneScan(
                                 @as(usize, blocks_w[comp_idx]) +
                                 @as(usize, block_x)) * 64;
                             const block = coefs[comp_idx][off .. off + 64];
-                            try decodeProgressiveBlock(
+                            decodeProgressiveBlock(
                                 &br,
                                 comp,
                                 dc_tables,
@@ -240,7 +282,7 @@ pub fn decodeOneScan(
                                 scan,
                                 frame.precision,
                                 &recovery,
-                            );
+                            ) catch |err| if (!try abandon(&recovery, &br, err)) return err;
                         }
                     }
                 }
@@ -274,14 +316,13 @@ pub fn decodeOneScan(
             var bx: u32 = 0;
             while (bx < bw) : (bx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    try handleRestart(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
-                    recovery.truncated = false;
+                    try restartBoundary(&br, entropy_start, &prev_dc, &eob_run, &expected_rst, &recovery);
                     units_since_rst = 0;
                 }
                 const off: usize = (@as(usize, by) * @as(usize, stride) +
                     @as(usize, bx)) * 64;
                 const block = coefs[comp_idx][off .. off + 64];
-                try decodeProgressiveBlock(
+                decodeProgressiveBlock(
                     &br,
                     comp,
                     dc_tables,
@@ -293,7 +334,7 @@ pub fn decodeOneScan(
                     scan,
                     frame.precision,
                     &recovery,
-                );
+                ) catch |err| if (!try abandon(&recovery, &br, err)) return err;
                 units_since_rst += 1;
             }
         }
@@ -330,9 +371,30 @@ pub fn decodeOneScan(
                     return error.TruncatedStream;
                 }
             };
-            if (err != error.PaddingZeroBits) return error.BackendError;
+            if (err != error.PaddingZeroBits) {
+                if (!options.lenient) return error.BackendError;
+                // Tolerant decoding (owner, 2026-11-28): with the fault
+                // recorded, resume at the next marker.
+                if (err == error.InvalidEntropyBoundary and br.trailingBytesAfterPadding() == null) if (options.findings_sink) |sink| {
+                    try sink.emit(.fail, .huffman_table_corrupt, @intCast(entropy_start + br.byte_pos), "invalid progressive Huffman entropy at scan end");
+                };
+                br.abandonToMarker();
+                break :zero 0;
+            }
             if (options.findings_sink) |sink| try sink.emitZeroPadding(entropy_start + br.padByteOffset(), br.padBitCount());
             br.seekToMarker();
+            if (!br.marker_seen and options.lenient) {
+                // Whole bytes between the zero padding and the marker are a
+                // fault the known-defect note does not cover.
+                const from = br.byte_pos;
+                br.abandonToMarker();
+                if (br.marker_seen and br.byte_pos > from) if (options.findings_sink) |sink| {
+                    const n = br.byte_pos - from;
+                    var buf: [96]u8 = undefined;
+                    const detail = std.fmt.bufPrint(&buf, "{d} whole {s} after zero padding before marker 0x{X:0>2}", .{ n, if (n == 1) "byte" else "bytes", br.marker_byte }) catch buf[0..0];
+                    try sink.emit(.fail, .extraneous_bytes_before_marker, @intCast(entropy_start + from), detail);
+                };
+            }
             break :zero 0;
         };
     } else br.seekToMarker();

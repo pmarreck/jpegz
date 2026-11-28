@@ -248,6 +248,7 @@ pub fn decodeWithOptions(
                 // Decode this scan into coefficient buffers; return the
                 // byte position past the entropy data (just before the
                 // next marker's 0xFF).
+                var abandoned = false;
                 pos = try decodeOneScan(
                     data,
                     pos,
@@ -262,7 +263,9 @@ pub fn decodeWithOptions(
                     &scan,
                     restart_interval,
                     options,
+                    &abandoned,
                 );
+                if (abandoned) skipper.markAbandoned(&scan);
             },
             // Standalone markers we can skip safely.
             0x01, 0xD0...0xD7 => continue,

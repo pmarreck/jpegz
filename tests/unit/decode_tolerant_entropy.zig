@@ -43,19 +43,23 @@ const Scan = struct {
     entropy: usize,
     comps: []const u8,
     tables: [4]u8,
+    /// For each scan component, the codes of DC difference 0 and of EOB in
+    /// the tables in force at this scan (progressive files redefine them).
+    zero_dc: [4]?Code = .{ null, null, null, null },
+    eob: [4]?Code = .{ null, null, null, null },
 };
 
 /// The parts of a baseline file the encoder below needs.
 const Parsed = struct {
-    dc: [4]Table = undefined,
-    ac: [4]Table = undefined,
+    dc: [4]Table = .{ .{}, .{}, .{}, .{} },
+    ac: [4]Table = .{ .{}, .{}, .{}, .{} },
     width: usize = 0,
     height: usize = 0,
     ids: [4]u8 = undefined,
     sampling: [4][2]usize = undefined,
     nf: usize = 0,
     restart: usize = 0,
-    scans: [4]Scan = undefined,
+    scans: [16]Scan = undefined,
     ns: usize = 0,
 
     fn of(data: []const u8) Parsed {
@@ -66,7 +70,7 @@ const Parsed = struct {
             const len = (@as(usize, data[pos + 2]) << 8) | data[pos + 3];
             const body = data[pos + 4 .. pos + 2 + len];
             switch (marker) {
-                0xc0, 0xc1 => {
+                0xc0, 0xc1, 0xc2 => {
                     p.height = (@as(usize, body[1]) << 8) | body[2];
                     p.width = (@as(usize, body[3]) << 8) | body[4];
                     p.nf = body[5];
@@ -90,7 +94,11 @@ const Parsed = struct {
                 0xda => {
                     const ns = body[0];
                     var s: Scan = .{ .entropy = pos + 2 + len, .comps = body[1 .. 1 + 2 * ns], .tables = undefined };
-                    for (0..ns) |j| s.tables[j] = body[2 + 2 * j];
+                    for (0..ns) |j| {
+                        s.tables[j] = body[2 + 2 * j];
+                        s.zero_dc[j] = p.dc[(s.tables[j] >> 4) & 3].codes[0];
+                        s.eob[j] = p.ac[s.tables[j] & 3].codes[0x00];
+                    }
                     p.scans[p.ns] = s;
                     p.ns += 1;
                     // Skip the entropy data to the next non-RST marker.
@@ -204,8 +212,8 @@ test "a tolerant decode abandons a damaged restart interval and resumes at the n
         var bits: Bits = .{};
         defer bits.out.deinit(allocator);
         for (0..in_interval) |_| for (0..s.comps.len / 2) |j| for (0..geometry.blocks[j]) |_| {
-            try bits.put(allocator, p.dc[s.tables[j] >> 4].codes[0].?);
-            try bits.put(allocator, p.ac[s.tables[j] & 15].codes[0x00].?);
+            try bits.put(allocator, s.zero_dc[j].?);
+            try bits.put(allocator, s.eob[j].?);
         };
         const zero_blocks = try bits.finish(allocator);
         defer allocator.free(zero_blocks);
@@ -308,6 +316,159 @@ test "moving past bytes after zero padding still records them as a fault" {
         defer image.deinit(allocator);
         var fails: usize = 0;
         for (sink.items()) |f| fails += @intFromBool(f.severity == .fail and f.code == .extraneous_bytes_before_marker);
+        try std.testing.expectEqual(@as(usize, 1), fails);
+    }
+}
+
+fn cutScans(allocator: std.mem.Allocator, data: []const u8, p: *const Parsed, cut: []const usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var from: usize = 0;
+    for (cut) |s| {
+        // From the SOS marker to the marker after its entropy data.
+        const sos = std.mem.lastIndexOf(u8, data[0..p.scans[s].entropy], &.{ 0xff, 0xda }).?;
+        try out.appendSlice(allocator, data[from..sos]);
+        var e = p.scans[s].entropy;
+        while (!(data[e] == 0xff and data[e + 1] != 0 and (data[e + 1] < 0xd0 or data[e + 1] > 0xd7))) e += 1;
+        from = e;
+    }
+    try out.appendSlice(allocator, data[from..]);
+    return out.toOwnedSlice(allocator);
+}
+
+test "a tolerant progressive decode abandons a damaged interval and skips the refinements that depend on it" {
+    // Ten scans, a restart every MCU (every block in one-component scans):
+    // DC first; Y 1..5; Cr; Cb; Y 6..63; Y 1..63 refining; DC refining; Cr,
+    // Cb and Y refining. The damaged interval re-encodes as empty in the
+    // expected file: DC difference 0 for a DC scan, EOB for an AC scan.
+    // libjpeg-turbo smooths blocks whose low AC coefficients are not fully
+    // refined, which jpegz does not, so it judges coefficients: it must agree
+    // with jpegz's strict decode of the expected file, whose pixels the
+    // tolerant decode of the damaged file must then match.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_32x32_rgb420_progressive_1b.jpg");
+    const p = Parsed.of(fixture);
+    try std.testing.expectEqual(@as(usize, 10), p.ns);
+    const Case = struct { scan: usize, interval: usize, cut: []const usize, notes: usize };
+    for ([_]Case{
+        .{ .scan = 1, .interval = 9, .cut = &.{ 5, 9 }, .notes = 2 }, // Y 1..5: both Y refinements
+        .{ .scan = 2, .interval = 3, .cut = &.{7}, .notes = 1 }, // Cr: its refinement
+    }, 0..) |c, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        const s = p.scans[c.scan];
+        const span = interval(fixture, s.entropy, c.interval);
+        const geometry = p.mcus(s);
+        var bits: Bits = .{};
+        defer bits.out.deinit(allocator);
+        for (0..@min(p.restart, geometry.count - c.interval * p.restart)) |_| for (0..s.comps.len / 2) |j| for (0..geometry.blocks[j]) |_| {
+            try bits.put(allocator, s.eob[j].?);
+        };
+        const empty = try bits.finish(allocator);
+        defer allocator.free(empty);
+        const repaired = try splice(allocator, fixture, span, empty);
+        defer allocator.free(repaired);
+        const rp = Parsed.of(repaired);
+        const expected = try cutScans(allocator, repaired, &rp, c.cut);
+        defer allocator.free(expected);
+        const damaged = try splice(allocator, fixture, span, &.{ 0xff, 0x00, 0xff, 0x00 });
+        defer allocator.free(damaged);
+
+        // The two decoders agree on the expected file's coefficients (in
+        // builds with the libjpeg-turbo oracle).
+        if (comptime @hasDecl(jpegz.internal.WrapperCoefDump, "deinit")) {
+            var theirs = try jpegz.internal.wrapperDumpCoefs(allocator, expected);
+            defer theirs.deinit(allocator);
+            var ours = try jpegz.internal.progressiveDecodeAndDumpCoefs(allocator, expected);
+            defer ours.deinit(allocator);
+            for (0..3) |k| try std.testing.expectEqualSlices(i16, theirs.coefs[k], ours.coefs[k]);
+        }
+
+        if (jpegz.decode(allocator, damaged)) |img| {
+            var i = img;
+            i.deinit(allocator);
+            return error.TestExpectedStrictFailure;
+        } else |_| {}
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        var got = try jpegz.decodeWithOptions(allocator, damaged, .{ .lenient = true, .findings_sink = &sink });
+        defer got.deinit(allocator);
+        var want = try jpegz.decode(allocator, expected);
+        defer want.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, want.pixels, got.pixels);
+
+        var fails: usize = 0;
+        var notes: usize = 0;
+        for (sink.items()) |f| {
+            if (f.severity == .fail) {
+                fails += 1;
+                try std.testing.expectEqual(jpegz.FindingCode.entropy_decode_invalid, f.code);
+                try std.testing.expectEqual(@as(?u64, span[0]), f.offset);
+            }
+            if (f.code == .scan_not_judged) {
+                notes += 1;
+                try std.testing.expectEqualStrings("scan not judged: it refines coefficients that a scan abandoned after a fault leaves incomplete", f.detail.?);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), fails);
+        try std.testing.expectEqual(c.notes, notes);
+    }
+}
+
+test "a damaged DC interval does not stop the DC refinements" {
+    // A DC refinement adds one bit per block whatever the block's DC value,
+    // so abandoning part of a DC first scan leaves later scans judged. The
+    // fixture's DC tables code no difference 0, so no expected file can be
+    // encoded here; the AC cases above check the pixels.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_32x32_rgb420_progressive_1b.jpg");
+    const p = Parsed.of(fixture);
+    const span = interval(fixture, p.scans[0].entropy, 2);
+    const damaged = try splice(allocator, fixture, span, &.{ 0xff, 0x00, 0xff, 0x00 });
+    defer allocator.free(damaged);
+    var sink = jpegz.FindingsSink.init(allocator);
+    defer sink.deinit();
+    var got = try jpegz.decodeWithOptions(allocator, damaged, .{ .lenient = true, .findings_sink = &sink });
+    defer got.deinit(allocator);
+    var fails: usize = 0;
+    for (sink.items()) |f| {
+        try std.testing.expect(f.code != .scan_not_judged);
+        if (f.severity != .fail) continue;
+        fails += 1;
+        try std.testing.expectEqual(@as(?u64, span[0]), f.offset);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fails);
+}
+
+test "a tolerant progressive decode moves past bytes after a scan's last block" {
+    // FAIL 8 at the first byte; every block decoded before them, so the
+    // picture is the clean file's.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_32x32_rgb420_progressive_1b.jpg");
+    const p = Parsed.of(fixture);
+    for ([_]usize{ 0, 4, 9 }) |scan| {
+        errdefer std.debug.print("scan {d}\n", .{scan});
+        var e = p.scans[scan].entropy;
+        while (!(fixture[e] == 0xff and fixture[e + 1] != 0 and (fixture[e + 1] < 0xd0 or fixture[e + 1] > 0xd7))) e += 1;
+        const damaged = try std.mem.concat(allocator, u8, &.{ fixture[0..e], &.{ 0x12, 0x34 }, fixture[e..] });
+        defer allocator.free(damaged);
+        if (jpegz.decode(allocator, damaged)) |img| {
+            var i = img;
+            i.deinit(allocator);
+            return error.TestExpectedStrictFailure;
+        } else |_| {}
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        var got = try jpegz.decodeWithOptions(allocator, damaged, .{ .lenient = true, .findings_sink = &sink });
+        defer got.deinit(allocator);
+        var clean = try jpegz.internal.wrapperDecode(allocator, fixture);
+        defer clean.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+        var fails: usize = 0;
+        for (sink.items()) |f| if (f.severity == .fail) {
+            fails += 1;
+            try std.testing.expectEqual(jpegz.FindingCode.extraneous_bytes_before_marker, f.code);
+            try std.testing.expectEqual(@as(?u64, e), f.offset);
+        };
         try std.testing.expectEqual(@as(usize, 1), fails);
     }
 }
