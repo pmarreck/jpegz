@@ -34,27 +34,39 @@ pattern the Huffman paths just lost. The untyped rows (InvalidMarker,
 TruncatedStream with no FAIL) need triage. Some are header damage with no
 decodable picture, which validation's marker walk already reports.
 
-## Proposed design (not built)
+## Built (2026-11-29)
 
-1. **Abandonment.** After a data fault's FAIL is recorded, the rest of the
-   restart interval (T.87 with DRI), or of the scan without restarts, is
-   abandoned. Decoding resumes at the next RST, where T.87 re-initializes
-   the context variables, run state and coder, as on the DCT paths.
-2. **Fill.** Abandoned samples reconstruct with zero prediction error, as
-   SOF3 reconstructs an abandoned interval with zero differences: each
-   sample is its predictor value, computed from its neighbors, with no
-   context update. This is deterministic and does not invent texture.
-   A constant fill is the alternative; it is simpler but leaves seams.
-3. **Oracle.** For SOF3 the oracle was libjpeg-turbo decoding the same file
-   with the damaged interval recoded as all-zero differences. The JPEG-LS
-   analogue needs an encoder that writes a chosen interval with zero
-   errors. Whether CharLS (already a build-time oracle) can be driven to
-   do that, or a small purpose-built writer is needed, is the first thing
-   to settle.
-4. Strict decoding is unchanged.
+1. **Abandonment.** After a data fault's finding is recorded, the rest of
+   the restart interval, or of the scan without restarts, is abandoned
+   (`jpegls_report.Tolerance`). Decoding resumes just past the next RSTm,
+   where T.87 re-initializes the context variables, run state and coder,
+   so every later interval decodes exactly as in the intact stream.
+2. **Fill.** Each abandoned sample is predicted from its neighbors by the
+   MED predictor alone (T.87 A.4.1), with no context correction, since the
+   contexts after a fault are unknown. This follows the SOF3 precedent
+   (zero differences), is deterministic, and does not invent texture.
+3. **Restart boundaries.** A wrong RSTm is FAIL 57 and decoding resumes
+   past it. As on the DCT paths, the expected index then advances by one,
+   so one damaged marker byte costs one finding. A missing RSTm is FAIL
+   56, and the scan's data ends there: its remaining intervals are filled
+   without further findings. After an abandoned interval, the next RSTm
+   resumes decoding whatever its index; an unexpected index is FAIL 57.
+4. **Starvation.** Reads past the entropy data are reported once, as the
+   truncation they are, with the fault they caused.
+5. **Oracle.** For the conformance streams with a restart every 7 lines
+   (all three interleave modes), damage inside interval 1. Every row
+   outside it equals the intact stream's decode exactly. Inside it, the
+   rows after the fault follow a MED reference written from T.87 A.2.1's
+   neighbor rules, independent of the decoder's line buffers.
+6. Strict decoding is unchanged. Validation runs the decoder tolerantly,
+   as it runs the others, so the scans after a fault are judged.
 
-## Prerequisite
+Sweep result (101 JPEG fixtures and 5,000 mutants): no report changes;
+218 more JPEG-LS mutants decode tolerantly. Left for triage: 42
+InvalidMarker and 24 TruncatedStream stops with no finding, 15
+unsupported precisions, 5 undefined mapping tables and 3 invalid context
+tables. Some of these are header damage that leaves no decodable picture.
 
-src/decode/jpegls.zig holds 1,340 code lines, over the 500-line gate.
-Split it into coherent, independently testable modules with no behavior
-change before the tolerant work touches it.
+Prerequisite, done: src/decode/jpegls.zig (1,340 code lines) was split
+into markers, mapping and scan modules with no behavior change (e02ea9f);
+the scan reporting and tolerance state live in jpegls_report.zig.

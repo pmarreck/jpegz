@@ -14,6 +14,7 @@ test {
     _ = @import("decode_basics.zig");
     _ = @import("decode_early_parity.zig");
     _ = @import("decode_jpegls_faults.zig");
+    _ = @import("decode_jpegls_tolerant.zig");
     _ = @import("decode_jpegls_maxval.zig");
     _ = @import("decode_arith_12bit.zig");
     _ = @import("decode_lossless.zig");

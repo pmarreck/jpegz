@@ -41,7 +41,7 @@ pub fn checkCodec(allocator: Allocator, data: []const u8, variant: Variant, sink
         // Subsampled planes are decoded and checked, then discarded.
         var planes: [4]?types.Image = .{ null, null, null, null };
         defer for (&planes) |*plane| if (plane.*) |*image| image.deinit(allocator);
-        var image = try @import("../decode/jpegls.zig").decodeWithOptions(allocator, data, .{ .findings_sink = sink, .map_samples = false, .planes = &planes });
+        var image = try @import("../decode/jpegls.zig").decodeWithOptions(allocator, data, .{ .findings_sink = sink, .map_samples = false, .planes = &planes, .lenient = true });
         image.deinit(allocator);
         return;
     }

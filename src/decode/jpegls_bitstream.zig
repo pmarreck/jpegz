@@ -126,6 +126,31 @@ pub const BitReader = struct {
         self.marker_byte = 0;
     }
 
+    /// Tolerant decoding, after an abandoned restart interval: find the next
+    /// marker and, when it is an RSTm, continue just past it with a fresh
+    /// bit buffer, as `skipToRestart` does, whatever its index. Returns the
+    /// marker byte and the offset of its FF. Any other marker, or the end of
+    /// the data, leaves the reader as it was and returns null.
+    pub fn seekRestart(self: *BitReader) ?struct { marker: u8, at: usize } {
+        var i: usize = if (self.pos > 0) self.pos - 1 else 0;
+        while (true) : (i += 1) {
+            if (i + 1 >= self.data.len) return null;
+            if (self.data[i] == 0xFF and self.data[i + 1] >= 0x80) break;
+        }
+        var j = i + 1;
+        while (j < self.data.len and self.data[j] == 0xFF) j += 1;
+        if (j >= self.data.len or self.data[j] < 0xD0 or self.data[j] > 0xD7) return null;
+        self.fault_pos = null;
+        self.pos = j + 1;
+        self.buf = 0;
+        self.valid = 0;
+        self.last_byte_was_ff = false;
+        self.marker_seen = false;
+        self.segment_starved = false;
+        self.marker_byte = 0;
+        return .{ .marker = self.data[j], .at = i };
+    }
+
     /// What lies between the last bit read and the next marker (T.87 A.1:
     /// "An incomplete byte, just before a marker, is padded with zero-valued
     /// bits"; optional FF fill may precede the marker, D.4/C.1).

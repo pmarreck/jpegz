@@ -22,6 +22,7 @@ const jls_scan_rgb = @import("jpegls_scan_rgb.zig");
 const jls_mapping = @import("jpegls_mapping.zig");
 const jls_markers = @import("jpegls_markers.zig");
 const jls_scan = @import("jpegls_scan.zig");
+const jls_report = @import("jpegls_report.zig");
 pub const ComponentInfo = jls_markers.ComponentInfo;
 pub const Derivation = jls_markers.Derivation;
 pub const FrameInfo = jls_markers.FrameInfo;
@@ -36,12 +37,12 @@ const MappingTable = jls_mapping.MappingTable;
 const MappingTail = jls_mapping.MappingTail;
 pub const Oversize = jls_markers.Oversize;
 pub const PresetParams = jls_markers.PresetParams;
-const ScanError = jls_scan.ScanError;
+const ScanError = jls_report.ScanError;
 pub const ScanInfo = jls_markers.ScanInfo;
-const ScanReport = jls_scan.ScanReport;
+const ScanReport = jls_report.ScanReport;
 const applyMapping = jls_mapping.applyMapping;
 const applyPointTransform = jls_mapping.applyPointTransform;
-const asFault = jls_scan.asFault;
+const asFault = jls_report.asFault;
 const checkMapping = jls_mapping.checkMapping;
 const customMaxval = jls_scan.customMaxval;
 const decodeScanLine = jls_scan.decodeScanLine;
@@ -49,7 +50,7 @@ const decodeScanMono = jls_scan.decodeScanMono;
 const decodeScanRgb = jls_scan_rgb.decodeScanRgb;
 pub const dnlLines = jls_markers.dnlLines;
 const endOfScan = jls_markers.endOfScan;
-const faultFinding = jls_scan.faultFinding;
+const faultFinding = jls_report.faultFinding;
 pub const oversizeDimensions = jls_markers.oversizeDimensions;
 const parseLse = jls_markers.parseLse;
 const parseMapping = jls_mapping.parseMapping;
@@ -115,8 +116,9 @@ fn decodeScanReported(
     scan: *const ScanInfo,
     preset: *const PresetParams,
     sink: ?*findings_mod.FindingsSink,
+    lenient: bool,
 ) Error!types.Image {
-    var report: ScanReport = .{ .sink = sink, .base = start };
+    var report: ScanReport = .{ .sink = sink, .base = start, .lenient = lenient };
     const entropy = data[start..];
     const result: ScanError!types.Image = if (frame.num_components == 1 or scan.ILV == 0)
         // ILV is irrelevant for single-component scans (T.87 A.2): the
@@ -135,7 +137,7 @@ fn decodeScanReported(
             // Zero bits supplied past the entropy data make invalid codes;
             // the cause then is the data ending early, not the code.
             if (report.starved) {
-                try reportStarvation(s, &report, start, data.len);
+                try report.starvation(s, data.len);
             } else {
                 const finding = faultFinding(fault);
                 s.emitExact(.fail, finding.code, @intCast(start + report.fault_at), finding.detail) catch return error.OutOfMemory;
@@ -145,25 +147,10 @@ fn decodeScanReported(
     };
     errdefer image.deinit(allocator);
     // Reads past the entropy data got zero bits, as T.81 decoders recover.
-    if (report.starved) if (sink) |s| try reportStarvation(s, &report, start, data.len);
+    if (report.starved and !report.starvation_reported) if (sink) |s| try report.starvation(s, data.len);
     return image;
 }
 
-/// Report reads that ran past the entropy data: at the end of the input
-/// (`truncated_stream`), or at a marker (`insufficient_data`, or 57 for an
-/// RSTm inside an interval), with the parity validate asked for.
-fn reportStarvation(s: *findings_mod.FindingsSink, report: *const ScanReport, start: usize, data_len: usize) Error!void {
-    {
-        if (report.exhausted) {
-            // data_len is not a byte of the input, so this offset is not exact.
-            s.emit(.fail, .truncated_stream, @intCast(data_len), "JPEG-LS entropy data ended before every line was decoded") catch return error.OutOfMemory;
-        } else if (report.marker_at) |at| {
-            const rst = report.marker_byte >= 0xD0 and report.marker_byte <= 0xD7;
-            s.emitExact(.fail, if (rst) .restart_marker_unexpected else .insufficient_data, @intCast(start + at),
-                if (rst) "RSTm inside a restart interval: entropy data ended early" else "marker reached before every line was decoded") catch return error.OutOfMemory;
-        }
-    }
-}
 /// Caller-supplied knobs. Mirrors `baseline.DecodeOptions` shape so the
 /// dispatcher can pass through a `FindingsSink` uniformly. The only
 /// emit site in v1 JPEG-LS is the marker walker's extraneous-bytes
@@ -182,6 +169,12 @@ pub const DecodeOptions = struct {
     /// NotImplemented: one raster cannot hold them. The caller frees the
     /// planes.
     planes: ?*[4]?types.Image = null,
+    /// Tolerant decoding (owner, 2026-11-28: keep going): a fault inside a
+    /// scan's data records its finding and abandons only the rest of that
+    /// restart interval, or of the scan without restarts, whose samples are
+    /// predicted from their neighbors (`jpegls_report.Tolerance`); decoding
+    /// resumes after the next RSTm. False: the first fault stops the decode.
+    lenient: bool = false,
 };
 
 /// Every component plane at its own size: subsampled frames decode into
@@ -371,7 +364,7 @@ pub fn decodeWithOptions(
                     if (scan.num_components != 1) return error.InvalidMarker;
                     const ci = scan.comp_indices[0];
                     if (planes[ci] != null) return error.InvalidMarker;
-                    planes[ci] = try decodeScanChecked(allocator, data, pos, &frame.?, &scan, &preset, lse_at, options.findings_sink);
+                    planes[ci] = try decodeScanChecked(allocator, data, pos, &frame.?, &scan, &preset, lse_at, options.findings_sink, options.lenient);
                     try applyPointTransform(&planes[ci].?, &frame.?, &scan, options.findings_sink);
                     if (options.map_samples) try applyMapping(&planes[ci].?, &scan, &tables);
                     planes_done += 1;
@@ -379,7 +372,7 @@ pub fn decodeWithOptions(
                     pos = endOfScan(data, pos) orelse return error.TruncatedStream;
                     continue;
                 }
-                var image = try decodeScanChecked(allocator, data, pos, &frame.?, &scan, &preset, lse_at, options.findings_sink);
+                var image = try decodeScanChecked(allocator, data, pos, &frame.?, &scan, &preset, lse_at, options.findings_sink, options.lenient);
                 errdefer image.deinit(allocator);
                 try applyPointTransform(&image, &frame.?, &scan, options.findings_sink);
                 if (options.map_samples) try applyMapping(&image, &scan, &tables);
@@ -423,15 +416,16 @@ fn decodeScanChecked(
     preset: *const PresetParams,
     lse_at: ?usize,
     sink: ?*findings_mod.FindingsSink,
+    lenient: bool,
 ) Error!types.Image {
-    if (!customMaxval(preset.*, frame.P)) return decodeScanReported(allocator, data, start, frame, scan, preset, sink);
+    if (!customMaxval(preset.*, frame.P)) return decodeScanReported(allocator, data, start, frame, scan, preset, sink, lenient);
 
     var spec_sink = findings_mod.FindingsSink.init(allocator);
     defer spec_sink.deinit();
     var spec_scan = scan.*;
     spec_scan.derivation = .spec;
     var spec_err: ?Error = null;
-    var spec_image: ?types.Image = decodeScanReported(allocator, data, start, frame, &spec_scan, preset, &spec_sink) catch |err| switch (err) {
+    var spec_image: ?types.Image = decodeScanReported(allocator, data, start, frame, &spec_scan, preset, &spec_sink, lenient) catch |err| switch (err) {
         error.OutOfMemory, error.NotImplemented => return err,
         else => blk: {
             spec_err = err;
@@ -444,7 +438,7 @@ fn decodeScanChecked(
     defer charls_sink.deinit();
     var charls_scan = scan.*;
     charls_scan.derivation = .charls;
-    const charls_clean = if (decodeScanReported(allocator, data, start, frame, &charls_scan, preset, &charls_sink)) |image| blk: {
+    const charls_clean = if (decodeScanReported(allocator, data, start, frame, &charls_scan, preset, &charls_sink, lenient)) |image| blk: {
         var owned = image;
         owned.deinit(allocator);
         break :blk charls_sink.items().len == 0;
@@ -496,4 +490,5 @@ test {
     _ = jls_mapping;
     _ = jls_scan;
     _ = jls_scan_rgb;
+    _ = jls_report;
 }

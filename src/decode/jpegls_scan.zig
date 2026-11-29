@@ -9,7 +9,6 @@ const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
 const codec = @import("jpegls_codec.zig");
 const bitstream = @import("jpegls_bitstream");
-const findings_mod = @import("findings.zig");
 const Error = errors.DecodeError;
 const jls_markers = @import("jpegls_markers.zig");
 const Derivation = jls_markers.Derivation;
@@ -19,72 +18,11 @@ const PresetParams = jls_markers.PresetParams;
 const ScanInfo = jls_markers.ScanInfo;
 const maxFactors = jls_markers.maxFactors;
 const planeDims = jls_markers.planeDims;
-
-/// Entropy faults a scan decoder can hit. `decodeWithOptions` turns each
-/// into a FAIL finding (validate rulings 2026-11-21) via the exhaustive
-/// `faultFinding` and returns `BackendError`; decoding stops there.
-pub const ScanFault = error{ GolombCodeInvalid, RunModeInvalid, RestartMissing, RestartUnexpected };
-pub const ScanError = Error || ScanFault;
-
-pub fn faultFinding(fault: ScanFault) struct { code: errors.FindingCode, detail: []const u8 } {
-    return switch (fault) {
-        error.GolombCodeInvalid => .{ .code = .jpegls_golomb_code_invalid, .detail = "Golomb code with a unary prefix longer than LIMIT - qbpp - 1 (T.87 A.5.3)" },
-        error.RunModeInvalid => .{ .code = .jpegls_invalid_run_mode, .detail = "run segment extends past the end of the line (T.87 A.7)" },
-        error.RestartMissing => .{ .code = .restart_marker_missing, .detail = "no RSTm marker at a restart-interval boundary" },
-        error.RestartUnexpected => .{ .code = .restart_marker_unexpected, .detail = "RSTm out of the modulo-8 sequence at a restart-interval boundary" },
-    };
-}
-
-/// The fault half of a scan error, or null for an ordinary decode error.
-pub fn asFault(err: ScanError) ?ScanFault {
-    return switch (err) {
-        error.GolombCodeInvalid, error.RunModeInvalid, error.RestartMissing, error.RestartUnexpected => |fault| fault,
-        else => null,
-    };
-}
-
-/// What a scan decoder leaves for its caller: where a fault points, and
-/// whether reads ran past the entropy data (zero bits supplied).
-pub const ScanReport = struct {
-    fault_at: usize = 0,
-    starved: bool = false,
-    exhausted: bool = false,
-    /// Offset of the marker's FF and the marker byte, when reads stopped at one.
-    marker_at: ?usize = null,
-    marker_byte: u8 = 0,
-    /// Where interval and scan-end findings go, and the offset of the
-    /// scan's entropy data in the input.
-    sink: ?*findings_mod.FindingsSink = null,
-    base: usize = 0,
-
-    /// T.87 A.1 at the end of a restart interval or scan: report nonzero
-    /// padding (123, FAIL) and whole leftover bytes (8, emitted as the T.81
-    /// path emits it; validate rulings 2026-11-22). A segment whose reads
-    /// ran out of data ends `.ok` here and is reported as truncation.
-    pub fn checkEnd(self: *const ScanReport, br: *const bitstream.BitReader, comptime where: enum { interval, scan_end }) Error!void {
-        const s = self.sink orelse return;
-        switch (br.segmentEnd()) {
-            .ok => {},
-            .padding => |pad| {
-                var buf: [64]u8 = undefined;
-                const detail = std.fmt.bufPrint(&buf, "{d} padding bit(s) not zero (T.87 A.1)", .{pad.bits}) catch buf[0..0];
-                s.emitExact(.fail, .jpegls_padding_not_zeros, @intCast(self.base + pad.offset), detail) catch return error.OutOfMemory;
-            },
-            .leftover => |at| s.emitExact(.warn, .extraneous_bytes_before_marker, @intCast(self.base + at),
-                if (where == .interval) "jpegls_interval" else "jpegls_scan_end") catch return error.OutOfMemory,
-        }
-    }
-
-    pub fn capture(self: *ScanReport, br: *const bitstream.BitReader) void {
-        self.fault_at = br.faultOffset();
-        self.starved = br.starved;
-        self.exhausted = br.exhausted;
-        if (br.marker_seen) {
-            self.marker_at = br.pos - 1;
-            self.marker_byte = br.marker_byte;
-        }
-    }
-};
+const jls_report = @import("jpegls_report.zig");
+const ScanError = jls_report.ScanError;
+const ScanReport = jls_report.ScanReport;
+const Tolerance = jls_report.Tolerance;
+const faultFinding = jls_report.faultFinding;
 
 const native_endian = builtin.cpu.arch.endian();
 
@@ -96,6 +34,41 @@ pub fn restartAt(state: *codec.ScanState, br: *bitstream.BitReader, P: u8, scan:
     try br.skipToRestart(0xD0 + @as(u8, rst_index.*));
     rst_index.* +%= 1;
     initScanState(state, P, scan.NEAR, preset, scan.derivation);
+}
+
+/// At a restart-interval boundary. A strict decode, or a tolerant one
+/// after a clean interval, checks the interval's end and consumes the
+/// expected RSTm (`restartAt`). After an abandoned interval, or a boundary
+/// fault a tolerant decode recorded, decoding resynchronizes just past the
+/// next RSTm, whatever its index (an unexpected one is reported when no
+/// boundary fault already was). As on the DCT paths, the expected index
+/// then advances by one, so one damaged marker byte costs one finding,
+/// not one per later marker. Another marker, or the
+/// end of the data, ends the scan's data (`Tolerance.ended`). True when the
+/// coding state restarted, so the caller zeroes its line buffers.
+pub fn restartBoundary(tol: *Tolerance, report: *ScanReport, state: *codec.ScanState, br: *bitstream.BitReader, P: u8, scan: *const ScanInfo, preset: PresetParams, rst_index: *u3) ScanError!bool {
+    if (tol.ended) return false;
+    var report_unexpected = true;
+    if (!tol.abandoned) {
+        try report.checkEnd(br, .interval);
+        restartAt(state, br, P, scan, preset, rst_index) catch |err| {
+            if (!try tol.fault(report, br, err)) return err;
+            report_unexpected = false;
+        };
+        if (!tol.abandoned) return true;
+    }
+    const rst = br.seekRestart() orelse {
+        tol.ended = true;
+        return false;
+    };
+    if (report_unexpected and rst.marker != 0xD0 + @as(u8, rst_index.*)) if (report.sink) |s| {
+        const finding = faultFinding(error.RestartUnexpected);
+        s.emitExact(.fail, finding.code, @intCast(report.base + rst.at), finding.detail) catch return error.OutOfMemory;
+    };
+    rst_index.* +%= 1;
+    initScanState(state, P, scan.NEAR, preset, scan.derivation);
+    tol.abandoned = false;
+    return true;
 }
 
 /// True at the first line of every restart interval after the first.
@@ -176,69 +149,15 @@ pub fn decodeScanMono(
     defer allocator.free(prev_line);
     @memset(prev_line, 0);
 
+    var tol: Tolerance = .{ .lenient = report.lenient };
     var rst_index: u3 = 0;
     var y: u32 = 0;
     while (y < H) : (y += 1) {
         if (restartDue(scan, y)) {
-            try report.checkEnd(&br, .interval);
-            try restartAt(&state, &br, P, scan, preset.*, &rst_index);
-            @memset(prev_line, 0);
+            if (try restartBoundary(&tol, report, &state, &br, P, scan, preset.*, &rst_index)) @memset(prev_line, 0);
         }
         @memset(cur_line, 0);
-        // T.87 §A.1.2: at start of line, Ra is set to the prior
-        // line's value at column 0. We store at index 1 (index 0
-        // is the left-of-image sentinel, kept 0).
-        cur_line[0] = prev_line[1];
-
-        var x: u32 = 0;
-        while (x < W) {
-            // Neighbors in our 1-indexed line buffer:
-            //   Ra = cur_line[x]      (just-decoded; at x=0 = Rb)
-            //   Rb = prev_line[x+1]
-            //   Rc = prev_line[x]
-            //   Rd = prev_line[x+2]   (replicates Rb at right edge)
-            const ra: i32 = cur_line[x];
-            const rb: i32 = prev_line[x + 1];
-            const rc: i32 = prev_line[x];
-            const rd: i32 = if (x + 1 < W) prev_line[x + 2] else rb;
-
-            const t1: i32 = @intCast(state.T1);
-            const t2: i32 = @intCast(state.T2);
-            const t3: i32 = @intCast(state.T3);
-            const near_i: i32 = @intCast(state.NEAR);
-            const q1 = codec.quantize(rd - rb, t1, t2, t3, near_i);
-            const q2 = codec.quantize(rb - rc, t1, t2, t3, near_i);
-            const q3 = codec.quantize(rc - ra, t1, t2, t3, near_i);
-
-            const ctx = codec.computeContextIndex(q1, q2, q3);
-            if (ctx.q == 0) {
-                const consumed = try decodeRun(&state, &br, 0, ra, cur_line, prev_line, x, W);
-                x += consumed;
-            } else {
-                const c_correction: i32 = @as(i32, state.contexts[0][ctx.q].C);
-                var px = codec.predictMed(ra, rb, rc);
-                px += codec.applySign(c_correction, ctx.sign);
-                if (px < 0) px = 0 else if (px > @as(i32, @intCast(state.MAXVAL))) px = @intCast(state.MAXVAL);
-
-                const k = codec.computeK(
-                    state.contexts[0][ctx.q].N,
-                    state.contexts[0][ctx.q].A,
-                );
-                const merrval = try codec.decodeGolombRice(&br, k, state.LIMIT, state.qbpp);
-                var errval = codec.mapMErrvalToErrval(merrval);
-                // T.87 A.5.2: the k = 0 error correction applies only when NEAR = 0.
-                if (k == 0 and state.NEAR == 0) {
-                    const b = state.contexts[0][ctx.q].B;
-                    const n_i: i32 = @intCast(state.contexts[0][ctx.q].N);
-                    if (2 * b + n_i - 1 < 0) errval = ~errval;
-                }
-                codec.updateState(&state, 0, ctx.q, errval);
-                const signed_err = codec.applySign(errval, ctx.sign);
-                const sample = codec.computeReconstructed(px, signed_err, state.MAXVAL, state.NEAR, state.RANGE);
-                cur_line[x + 1] = sample;
-                x += 1;
-            }
-        }
+        try decodeLineForComponent(&state, &br, 0, cur_line, prev_line, W, &tol, report);
         // Drain cur_line → pixels (run mode wrote to cur_line; finalize).
         var xc: u32 = 0;
         while (xc < W) : (xc += 1) {
@@ -256,7 +175,7 @@ pub fn decodeScanMono(
         @memcpy(prev_line, cur_line);
     }
 
-    try report.checkEnd(&br, .scan_end);
+    if (!tol.abandoned) try report.checkEnd(&br, .scan_end);
     return types.Image{
         .pixels = pixels,
         .width = W,
@@ -370,6 +289,8 @@ pub fn decodeLineForComponent(
     cur_line: []i32,
     prev_line: []const i32,
     W: u32,
+    tol: *Tolerance,
+    report: *ScanReport,
 ) ScanError!void {
     // T.87 §A.1.2: at start of line, Ra ← Rb. Store at index 1 (index
     // 0 is the left-of-image sentinel, kept 0).
@@ -377,51 +298,73 @@ pub fn decodeLineForComponent(
 
     var x: u32 = 0;
     while (x < W) {
-        const ra: i32 = cur_line[x];
-        const rb: i32 = prev_line[x + 1];
-        const rc: i32 = prev_line[x];
-        const rd: i32 = if (x + 1 < W) prev_line[x + 2] else rb;
-
-        const t1: i32 = @intCast(state.T1);
-        const t2: i32 = @intCast(state.T2);
-        const t3: i32 = @intCast(state.T3);
-        const near_i: i32 = @intCast(state.NEAR);
-        const q1 = codec.quantize(rd - rb, t1, t2, t3, near_i);
-        const q2 = codec.quantize(rb - rc, t1, t2, t3, near_i);
-        const q3 = codec.quantize(rc - ra, t1, t2, t3, near_i);
-        const ctx = codec.computeContextIndex(q1, q2, q3);
-
-        if (ctx.q == 0) {
-            const consumed = try decodeRun(state, br, ci, ra, cur_line, prev_line, x, W);
-            x += consumed;
-        } else {
-            // Regular-mode contexts are shared across components in
-            // ILV=1 — only `run_index` is per-component (per charls
-            // reference impl). Index `[0]` is the single canonical
-            // table; `ci` is intentionally not used here.
-            const c_correction: i32 = @as(i32, state.contexts[0][ctx.q].C);
-            var px = codec.predictMed(ra, rb, rc);
-            px += codec.applySign(c_correction, ctx.sign);
-            if (px < 0) px = 0 else if (px > @as(i32, @intCast(state.MAXVAL))) px = @intCast(state.MAXVAL);
-
-            const k = codec.computeK(
-                state.contexts[0][ctx.q].N,
-                state.contexts[0][ctx.q].A,
-            );
-            const merrval = try codec.decodeGolombRice(br, k, state.LIMIT, state.qbpp);
-            var errval = codec.mapMErrvalToErrval(merrval);
-            // T.87 A.5.2: the k = 0 error correction applies only when NEAR = 0.
-            if (k == 0 and state.NEAR == 0) {
-                const b = state.contexts[0][ctx.q].B;
-                const n_i: i32 = @intCast(state.contexts[0][ctx.q].N);
-                if (2 * b + n_i - 1 < 0) errval = ~errval;
-            }
-            codec.updateState(state, 0, ctx.q, errval);
-            const signed_err = codec.applySign(errval, ctx.sign);
-            const sample = codec.computeReconstructed(px, signed_err, state.MAXVAL, state.NEAR, state.RANGE);
-            cur_line[x + 1] = sample;
+        if (tol.abandoned) {
+            // An abandoned interval (Tolerance): MED prediction alone.
+            cur_line[x + 1] = codec.predictMed(cur_line[x], prev_line[x + 1], prev_line[x]);
             x += 1;
+            continue;
         }
+        x += decodeSampleAt(state, br, ci, cur_line, prev_line, x, W) catch |err| {
+            if (try tol.fault(report, br, err)) continue;
+            return err;
+        };
+    }
+}
+
+/// Decode the sample at `x` of a line in regular mode, or the run that
+/// starts there; returns how many samples it set.
+inline fn decodeSampleAt(
+    state: *codec.ScanState,
+    br: *bitstream.BitReader,
+    ci: usize,
+    cur_line: []i32,
+    prev_line: []const i32,
+    x: u32,
+    W: u32,
+) ScanError!u32 {
+    const ra: i32 = cur_line[x];
+    const rb: i32 = prev_line[x + 1];
+    const rc: i32 = prev_line[x];
+    const rd: i32 = if (x + 1 < W) prev_line[x + 2] else rb;
+
+    const t1: i32 = @intCast(state.T1);
+    const t2: i32 = @intCast(state.T2);
+    const t3: i32 = @intCast(state.T3);
+    const near_i: i32 = @intCast(state.NEAR);
+    const q1 = codec.quantize(rd - rb, t1, t2, t3, near_i);
+    const q2 = codec.quantize(rb - rc, t1, t2, t3, near_i);
+    const q3 = codec.quantize(rc - ra, t1, t2, t3, near_i);
+    const ctx = codec.computeContextIndex(q1, q2, q3);
+
+    if (ctx.q == 0) {
+        return decodeRun(state, br, ci, ra, cur_line, prev_line, x, W);
+    } else {
+        // Regular-mode contexts are shared across components in
+        // ILV=1 — only `run_index` is per-component (per charls
+        // reference impl). Index `[0]` is the single canonical
+        // table; `ci` is intentionally not used here.
+        const c_correction: i32 = @as(i32, state.contexts[0][ctx.q].C);
+        var px = codec.predictMed(ra, rb, rc);
+        px += codec.applySign(c_correction, ctx.sign);
+        if (px < 0) px = 0 else if (px > @as(i32, @intCast(state.MAXVAL))) px = @intCast(state.MAXVAL);
+
+        const k = codec.computeK(
+            state.contexts[0][ctx.q].N,
+            state.contexts[0][ctx.q].A,
+        );
+        const merrval = try codec.decodeGolombRice(br, k, state.LIMIT, state.qbpp);
+        var errval = codec.mapMErrvalToErrval(merrval);
+        // T.87 A.5.2: the k = 0 error correction applies only when NEAR = 0.
+        if (k == 0 and state.NEAR == 0) {
+            const b = state.contexts[0][ctx.q].B;
+            const n_i: i32 = @intCast(state.contexts[0][ctx.q].N);
+            if (2 * b + n_i - 1 < 0) errval = ~errval;
+        }
+        codec.updateState(state, 0, ctx.q, errval);
+        const signed_err = codec.applySign(errval, ctx.sign);
+        const sample = codec.computeReconstructed(px, signed_err, state.MAXVAL, state.NEAR, state.RANGE);
+        cur_line[x + 1] = sample;
+        return 1;
     }
 }
 
@@ -484,19 +427,18 @@ pub fn decodeScanLine(
         @memset(prev_lines[c], 0);
     }
 
+    var tol: Tolerance = .{ .lenient = report.lenient };
     var rst_index: u3 = 0;
     var m: u32 = 0;
     while (m < mcu_rows) : (m += 1) {
         if (restartDue(scan, m)) {
-            try report.checkEnd(&br, .interval);
-            try restartAt(&state, &br, P, scan, preset.*, &rst_index);
-            for (prev_lines[0..nc]) |line| @memset(line, 0);
+            if (try restartBoundary(&tol, report, &state, &br, P, scan, preset.*, &rst_index)) for (prev_lines[0..nc]) |line| @memset(line, 0);
         }
         for (0..nc) |c| {
             var v: u32 = 0;
             while (v < vf[c]) : (v += 1) {
                 @memset(cur_lines[c], 0);
-                try decodeLineForComponent(&state, &br, c, cur_lines[c], prev_lines[c], dims[c].w);
+                try decodeLineForComponent(&state, &br, c, cur_lines[c], prev_lines[c], dims[c].w, &tol, report);
                 const line = m * vf[c] + v;
                 if (line < dims[c].h) {
                     const row = planes[c][@as(usize, line) * dims[c].w * bps ..][0 .. @as(usize, dims[c].w) * bps];
@@ -509,7 +451,7 @@ pub fn decodeScanLine(
             }
         }
     }
-    try report.checkEnd(&br, .scan_end);
+    if (!tol.abandoned) try report.checkEnd(&br, .scan_end);
 
     const equal = for (dims[0..nc]) |d| {
         if (d.w != frame.width or d.h != frame.height) break false;
@@ -563,22 +505,6 @@ test "decodeRun: a run residual past the end of the line is RunModeInvalid (find
     var cur = [_]i32{0} ** 6;
     const prev = [_]i32{0} ** 6;
     try std.testing.expectError(error.RunModeInvalid, decodeRun(&state, &br, 0, 0, &cur, &prev, 0, 4));
-}
-
-test "every ScanFault is recognized and maps to its finding code" {
-    const want = .{
-        .{ error.GolombCodeInvalid, errors.FindingCode.jpegls_golomb_code_invalid },
-        .{ error.RunModeInvalid, errors.FindingCode.jpegls_invalid_run_mode },
-        .{ error.RestartMissing, errors.FindingCode.restart_marker_missing },
-        .{ error.RestartUnexpected, errors.FindingCode.restart_marker_unexpected },
-    };
-    try std.testing.expectEqual(@typeInfo(ScanFault).error_set.?.len, want.len);
-    inline for (want) |pair| {
-        const fault: ScanFault = pair[0];
-        try std.testing.expectEqual(@as(?ScanFault, fault), asFault(fault));
-        try std.testing.expectEqual(pair[1], faultFinding(fault).code);
-    }
-    try std.testing.expectEqual(@as(?ScanFault, null), asFault(error.TruncatedStream));
 }
 
 test "resetMaxval follows T.87 A.2.1 for the MAXVAL in force" {

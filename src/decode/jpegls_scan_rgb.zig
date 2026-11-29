@@ -10,12 +10,15 @@ const FrameInfo = jls_markers.FrameInfo;
 const PresetParams = jls_markers.PresetParams;
 const ScanInfo = jls_markers.ScanInfo;
 const jls_scan = @import("jpegls_scan.zig");
-const ScanError = jls_scan.ScanError;
-const ScanReport = jls_scan.ScanReport;
+const jls_report = @import("jpegls_report.zig");
+const ScanError = jls_report.ScanError;
+const ScanReport = jls_report.ScanReport;
+const Tolerance = jls_report.Tolerance;
 const initScanState = jls_scan.initScanState;
 const native_endian = @import("builtin").cpu.arch.endian();
 const restartAt = jls_scan.restartAt;
 const restartDue = jls_scan.restartDue;
+const restartBoundary = jls_scan.restartBoundary;
 
 /// Decode a 3-component sample-interleaved (ILV=2) JPEG-LS scan,
 /// 8 or 16-bit precision. Mirrors charls' `do_line<triplet<sample_type>>`.
@@ -59,13 +62,12 @@ pub fn decodeScanRgb(
     defer allocator.free(prev_line);
     @memset(prev_line, 0);
 
+    var tol: Tolerance = .{ .lenient = report.lenient };
     var rst_index: u3 = 0;
     var y: u32 = 0;
     while (y < H) : (y += 1) {
         if (restartDue(scan, y)) {
-            try report.checkEnd(&br, .interval);
-            try restartAt(&state, &br, P, scan, preset.*, &rst_index);
-            @memset(prev_line, 0);
+            if (try restartBoundary(&tol, report, &state, &br, P, scan, preset.*, &rst_index)) @memset(prev_line, 0);
         }
         @memset(cur_line, 0);
         // T.87 §A.1.2: at start of line, Ra(comp) ← Rb(comp). The left
@@ -106,33 +108,16 @@ pub fn decodeScanRgb(
                 if (ctx[ci].q != 0) all_zero_q = false;
             }
 
-            if (all_zero_q) {
-                const consumed = try decodeRunRgb(&state, &br, ra, cur_line, prev_line, x, W);
-                x += consumed;
-            } else {
-                ci = 0;
-                while (ci < 3) : (ci += 1) {
-                    const cstate = &state.contexts[0][ctx[ci].q];
-                    var px = codec.predictMed(ra[ci], rb[ci], rc[ci]);
-                    px += codec.applySign(@as(i32, cstate.C), ctx[ci].sign);
-                    if (px < 0) px = 0 else if (px > @as(i32, @intCast(state.MAXVAL))) px = @intCast(state.MAXVAL);
-
-                    const k = codec.computeK(cstate.N, cstate.A);
-                    const merrval = try codec.decodeGolombRice(&br, k, state.LIMIT, state.qbpp);
-                    var errval = codec.mapMErrvalToErrval(merrval);
-                    // T.87 A.5.2: the k = 0 error correction applies only when NEAR = 0.
-                    if (k == 0 and state.NEAR == 0) {
-                        const b = cstate.B;
-                        const n_i: i32 = @intCast(cstate.N);
-                        if (2 * b + n_i - 1 < 0) errval = ~errval;
-                    }
-                    codec.updateState(&state, 0, ctx[ci].q, errval);
-                    const signed_err = codec.applySign(errval, ctx[ci].sign);
-                    const sample = codec.computeReconstructed(px, signed_err, state.MAXVAL, state.NEAR, state.RANGE);
-                    cur_line[cur_idx + ci] = sample;
-                }
+            if (tol.abandoned) {
+                // An abandoned interval (Tolerance): MED prediction alone.
+                for (0..3) |c| cur_line[cur_idx + c] = codec.predictMed(ra[c], rb[c], rc[c]);
                 x += 1;
+                continue;
             }
+            x += decodeTripletAt(&state, &br, all_zero_q, ra, rb, rc, ctx, cur_line, prev_line, x, W) catch |err| {
+                if (try tol.fault(report, &br, err)) continue;
+                return err;
+            };
         }
         // Drain decoded line → RGB-interleaved raster pixels.
         var xc: u32 = 0;
@@ -155,7 +140,7 @@ pub fn decodeScanRgb(
         @memcpy(prev_line, cur_line);
     }
 
-    try report.checkEnd(&br, .scan_end);
+    if (!tol.abandoned) try report.checkEnd(&br, .scan_end);
     return types.Image{
         .pixels = pixels,
         .width = W,
@@ -165,6 +150,47 @@ pub fn decodeScanRgb(
         .source_color_space = .rgb,
         .layout = .rgb,
     };
+}
+
+/// Decode the triplet at `x` in regular mode, or the run that starts there
+/// (`all_zero_q`); returns how many triplets it set.
+inline fn decodeTripletAt(
+    state: *codec.ScanState,
+    br: *bitstream.BitReader,
+    all_zero_q: bool,
+    ra: [3]i32,
+    rb: [3]i32,
+    rc: [3]i32,
+    ctx: [3]codec.ContextLookup,
+    cur_line: []i32,
+    prev_line: []const i32,
+    x: u32,
+    W: u32,
+) ScanError!u32 {
+    if (all_zero_q) return decodeRunRgb(state, br, ra, cur_line, prev_line, x, W);
+    const cur_idx: usize = (@as(usize, x) + 1) * 3;
+    var ci: usize = 0;
+    while (ci < 3) : (ci += 1) {
+        const cstate = &state.contexts[0][ctx[ci].q];
+        var px = codec.predictMed(ra[ci], rb[ci], rc[ci]);
+        px += codec.applySign(@as(i32, cstate.C), ctx[ci].sign);
+        if (px < 0) px = 0 else if (px > @as(i32, @intCast(state.MAXVAL))) px = @intCast(state.MAXVAL);
+
+        const k = codec.computeK(cstate.N, cstate.A);
+        const merrval = try codec.decodeGolombRice(br, k, state.LIMIT, state.qbpp);
+        var errval = codec.mapMErrvalToErrval(merrval);
+        // T.87 A.5.2: the k = 0 error correction applies only when NEAR = 0.
+        if (k == 0 and state.NEAR == 0) {
+            const b = cstate.B;
+            const n_i: i32 = @intCast(cstate.N);
+            if (2 * b + n_i - 1 < 0) errval = ~errval;
+        }
+        codec.updateState(state, 0, ctx[ci].q, errval);
+        const signed_err = codec.applySign(errval, ctx[ci].sign);
+        const sample = codec.computeReconstructed(px, signed_err, state.MAXVAL, state.NEAR, state.RANGE);
+        cur_line[cur_idx + ci] = sample;
+    }
+    return 1;
 }
 
 /// Triplet run mode. The run-length code itself is byte-identical to

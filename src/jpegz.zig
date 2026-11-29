@@ -292,7 +292,7 @@ pub fn decodeWithOptions(
     // recognize — they'd misclassify and surface InvalidMarker
     // instead of NotImplemented.
     const jpegls_cleanroom = @import("decode/jpegls.zig");
-    if (jpegls_cleanroom.decodeWithOptions(allocator, data, .{ .findings_sink = options.findings_sink })) |img| {
+    if (jpegls_cleanroom.decodeWithOptions(allocator, data, .{ .findings_sink = options.findings_sink, .lenient = options.lenient })) |img| {
         return img;
     } else |err| switch (err) {
         error.NotImplemented => if (options.findings_sink) |sink| sink.truncate(findings_start),
