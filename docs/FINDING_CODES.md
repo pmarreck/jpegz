@@ -50,22 +50,22 @@ coordinator approved codes before 2026-11-06).
 | 72 | `dnl_misplaced` | jpegz | validate approval, 2026-11-21 | 0be9de3 (2026-11-21) |
 | 73 | `differential_frame_without_dhp` | jpegz | validate approval, 2026-11-21 | 0be9de3 (2026-11-21) |
 | 74 | `entropy_decode_invalid` | jpegz | validate approval, 2026-11-22 | 98983f8 (2026-11-22) |
-| 75 | `sos_table_selector_invalid` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
+| 75 | `sos_table_selector_invalid` | jpegz | validate approval, 2026-11-22 | 609b298 (2026-11-22) |
 | 76 | `scan_not_judged` | jpegz | validate approval, 2026-11-28 | d0bfbb8 (2026-11-28) |
 | 77 | `adobe_color_transform_undefined` | jpegz | validate approval, 2026-11-28 | 5605b53 (2026-11-28) |
-| 78 | `lossless_sample_out_of_range` | jpegz | validate approval, 2026-11-28 | this commit (2026-11-28) |
+| 78 | `lossless_sample_out_of_range` | jpegz | validate approval, 2026-11-28 | 76b0dfd (2026-11-28) |
 | 100 | `lossless_predictor_invalid` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 101 | `lossless_pointtransform_invalid` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 120 | `jpegls_invalid_run_mode` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 121 | `jpegls_context_table_invalid` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 122 | `jpegls_golomb_code_invalid` | jpegz | validate approval, 2026-11-21 | 32d2501 (2026-11-21) |
 | 123 | `jpegls_padding_not_zeros` | jpegz | validate approval, 2026-11-22 | 45c20ef (2026-11-22) |
-| 124 | `jpegls_mapping_table_undefined` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
-| 125 | `jpegls_mapping_with_point_transform` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
-| 126 | `jpegls_mapping_table_invalid` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
+| 124 | `jpegls_mapping_table_undefined` | jpegz | validate approval, 2026-11-22 | 6e38e37 (2026-11-22) |
+| 125 | `jpegls_mapping_with_point_transform` | jpegz | validate approval, 2026-11-22 | 6e38e37 (2026-11-22) |
+| 126 | `jpegls_mapping_table_invalid` | jpegz | validate approval, 2026-11-22 | 6e38e37 (2026-11-22) |
 | 127 | `jpegls_maxval_derivation` | jpegz | validate approval, 2026-11-22 | 86f99f9 (2026-11-22) |
 | 128 | `jpegls_point_transform_overflow` | jpegz | validate approval, 2026-11-22 | c13efbf (2026-11-22) |
-| 129 | `jpegls_sample_interleave_subsampled` | jpegz | validate approval, 2026-11-22 | this commit (2026-11-22) |
+| 129 | `jpegls_sample_interleave_subsampled` | jpegz | validate approval, 2026-11-22 | 3ddf9e4 (2026-11-22) |
 | 140 | `jp2_invalid_signature` | jp2z | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 141 | `jp2_invalid_codestream` | jp2z | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 142 | `jp2_bad_progression_order` | jp2z | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
@@ -118,7 +118,7 @@ coordinator approved codes before 2026-11-06).
 | 259 | `profile_violation` | jp2z | Assigned in jp2z's leaf registry | 82111d7 (2026-09-19) |
 | 260 | `reversible_exponent_mismatch` | jp2z | Assigned in jp2z's leaf registry | 82111d7 (2026-09-19) |
 | 261 | `cblk_contribution_ends_ff` | jp2z | Coordinator approval, 2026-10-28 | 446274f (2026-10-28) |
-| 262 | `jxl_invalid_coefficient_order` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
-| 263 | `jxl_invalid_patch` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
-| 264 | `jxl_invalid_ac_strategy` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
-| 265 | `jxl_invalid_toc_permutation` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
+| 262 | `jxl_invalid_coefficient_order` | libjxlz | validate approval, 2026-11-29 | aa8a237 (2026-11-29) |
+| 263 | `jxl_invalid_patch` | libjxlz | validate approval, 2026-11-29 | aa8a237 (2026-11-29) |
+| 264 | `jxl_invalid_ac_strategy` | libjxlz | validate approval, 2026-11-29 | aa8a237 (2026-11-29) |
+| 265 | `jxl_invalid_toc_permutation` | libjxlz | validate approval, 2026-11-29 | aa8a237 (2026-11-29) |
