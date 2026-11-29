@@ -214,6 +214,9 @@ pub const Walk = struct {
     history_known: bool = true,
     first_sos_offset: ?usize = null,
     first_missing_table: ?usize = null,
+    /// The SOS marker of that scan, on the sequential path: the codec check
+    /// skips it when some DHT exists (no K.3 fallback applies).
+    first_missing_sos: ?usize = null,
     /// Number of SOS (scan) markers seen.
     sos_count: u32 = 0,
     // T.81 Annex J: a DHP before the first frame makes the stream hierarchical,

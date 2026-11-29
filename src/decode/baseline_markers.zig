@@ -117,7 +117,8 @@ pub fn walkToNextScan(
                 pos.* += seg_len;
             },
             0xDA => {
-                if (skip.listed(options.skip_scans, pos.* - 2)) {
+                const sos_at = pos.* - 2;
+                if (skip.listed(options.skip_scans, sos_at)) {
                     skipped.* = true;
                     pos.* = skip.entropyEnd(data, skip.headerEnd(data, pos.*));
                     continue;
@@ -136,6 +137,10 @@ pub fn walkToNextScan(
                     return err;
                 };
                 pos.* += parseSegmentLength(data, pos.*);
+                if (try skipTableless(data, sos_at, pos, scan, frame, dc_tables, ac_tables, options)) {
+                    skipped.* = true;
+                    continue;
+                }
                 return scan;
             },
             0x01, 0xD0...0xD7 => continue,
@@ -244,6 +249,36 @@ pub fn parseSos(data: []const u8, pos: usize, frame: *FrameInfo) Error!ScanSelec
     }
     // Ss/Se/Ah/Al in the last 3 bytes — for baseline they're 0/63/0/0.
     return scan;
+}
+
+/// Tolerant decoding of a sequential scan that names a Huffman table no DHT
+/// segment defines (owner, 2026-11-28: keep going). Its data cannot be
+/// decoded, so the scan is skipped and its blocks stay zero; returns true
+/// then, with `pos.*` (past the scan's header) moved past its entropy data.
+/// A plain tolerant decode (no skip list) reports the first such scan as
+/// finding 69 at its Td/Ta byte, as validation's marker walk does; the
+/// findings already recorded say whether it was reported. In validation the
+/// walk reports that scan and lists it for skipping, so the decoder notes
+/// any later one as not judged, as the progressive decoder does. A strict
+/// decode is unaffected: it still fails at the scan's first block.
+pub fn skipTableless(data: []const u8, sos_at: usize, pos: *usize, scan: ScanSelection, frame: *const FrameInfo, dc: *const [4]?huffman.HuffmanTable, ac: *const [4]?huffman.HuffmanTable, options: DecodeOptions) Error!bool {
+    if (!options.lenient) return false;
+    const missing = for (scan.comp[0..scan.count], 0..) |ci, i| {
+        const c = frame.components[ci];
+        if (dc[c.dc_table] == null or ac[c.ac_table] == null) break i;
+    } else return false;
+    if (options.findings_sink) |sink| {
+        const reported = for (sink.items()) |f| {
+            if (f.code == .huffman_tables_missing) break true;
+        } else false;
+        if (options.skip_scans.len == 0 and !reported) {
+            try sink.emitExact(.fail, .huffman_tables_missing, scan.cs_pos[missing] + 1, scan_fault.text.table_missing);
+        } else {
+            try sink.emitExact(.info, .scan_not_judged, sos_at, "scan not judged: it names a Huffman table that no DHT segment defines, after the first such scan");
+        }
+    }
+    pos.* = skip.entropyEnd(data, pos.*);
+    return true;
 }
 
 pub fn noTablesDefined(dc: *const [4]?huffman.HuffmanTable, ac: *const [4]?huffman.HuffmanTable) bool {

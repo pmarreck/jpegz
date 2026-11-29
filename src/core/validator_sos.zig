@@ -62,6 +62,7 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             const ta = tdta & 0x0F;
             if ((td <= 3 and !w.dht_defined[0][td]) or (ta <= 3 and !w.dht_defined[1][ta])) {
                 w.first_missing_table = seg_body_start + 2 + 2 * sj;
+                w.first_missing_sos = marker_offset;
                 break;
             }
         }

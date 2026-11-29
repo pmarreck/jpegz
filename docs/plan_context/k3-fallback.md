@@ -81,3 +81,20 @@ decoding is unchanged.
 
 Still to check when implementing: in the four evidence files with an
 entropy fault, does each fault fall in a substituted table's data?
+
+## Update, 2026-11-29 afternoon: the scan is skipped, not stopped
+
+Independently of this decision, tolerant sequential decoding no longer
+stops at such a scan. It skips the scan, whose blocks stay zero, and
+decodes the scans around it. The first such scan is 69 at its Td/Ta byte,
+and any later one is not judged (INFO). Validation's codec check skips
+the scan too, so the untyped residue is gone: 42 reports over the mutant
+sweep lose it, with no verdict changes. A frame whose every scan was
+skipped decodes to its zero coefficients.
+
+On the lenient-decode gap this moves the 19 formerly stopping files to
+"decodes" (40 down to 21). Their skipped scans are zero, though, so their
+pixels still differ from libjpeg-turbo's, which fills destination 0 or 1
+with K.3. Adopting the proposal above would replace the skip with the
+K.3 substitution for destinations 0 and 1. Destinations 2 and 3 stay
+skipped either way.

@@ -52,6 +52,7 @@ pub const ScanSelection = @import("baseline_markers.zig").ScanSelection;
 pub const parseSos = @import("baseline_markers.zig").parseSos;
 const noTablesDefined = @import("baseline_markers.zig").noTablesDefined;
 const installK3Tables = @import("baseline_markers.zig").installK3Tables;
+const skipTableless = @import("baseline_markers.zig").skipTableless;
 pub const isKIdOneFrame = @import("baseline_markers.zig").isKIdOneFrame;
 pub const isKIdOneScan = @import("baseline_markers.zig").isKIdOneScan;
 const ScanTables = @import("baseline_entropy.zig").ScanTables;
@@ -374,7 +375,13 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
         const marker = (try nextMarker(data, &pos, options)) orelse continue;
 
         switch (marker) {
-            0xD9 => return fail("eoi_before_sos", error.TruncatedStream),
+            0xD9 => {
+                // Tolerant decoding skipped every scan (a header fault or a
+                // table no DHT defines): the frame's picture is its zero
+                // coefficients, and the skipped scans carry the findings.
+                if (skipped_first) if (frame) |*f| return allScansSkipped(allocator, data, pos, f, &quant_tables, &dc_tables, &ac_tables, &restart_interval, options, app14_color_transform, saw_jfif);
+                return fail("eoi_before_sos", error.TruncatedStream);
+            },
             0xC0, 0xC1 => { // SOF0 baseline DCT or SOF1 extended sequential DCT
                 // Per T.81 §A.4.2 / F.1.1: at 8-bit precision the SOF1
                 // bitstream is byte-identical to SOF0; only the marker
@@ -436,11 +443,12 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
                 pos += seg_len;
             },
             0xDA => { // SOS — entropy data follows
+                const sos_at = pos - 2;
                 if (frame == null) return fail("sos_before_sof", error.InvalidMarker);
                 // No DHT before the first scan: Motion-JPEG relies on the
                 // T.81 K.3 tables, as libjpeg-turbo does (finding 69).
                 if (noTablesDefined(&dc_tables, &ac_tables)) installK3Tables(&dc_tables, &ac_tables);
-                if (skip.listed(options.skip_scans, pos - 2)) {
+                if (skip.listed(options.skip_scans, sos_at)) {
                     skipped_first = true;
                     pos = skip.entropyEnd(data, skip.headerEnd(data, pos));
                     continue;
@@ -459,6 +467,10 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
                     return err;
                 };
                 pos += parseSegmentLength(data, pos);
+                if (try skipTableless(data, sos_at, &pos, scan, &frame.?, &dc_tables, &ac_tables, options)) {
+                    skipped_first = true;
+                    continue;
+                }
                 // 12-bit grayscale (A1 Part A) and 12-bit RGB (A1 Part B) take
                 // the u16-sample instantiation; the SOF gate above admits no
                 // other 12-bit component counts.
@@ -517,7 +529,18 @@ fn decodeImpl(allocator: Allocator, data: []const u8, options: DecodeOptions) Er
         }
     }
 
+    // The data ended after skipped scans, as at EOI above.
+    if (skipped_first) if (frame) |*f| return allScansSkipped(allocator, data, pos, f, &quant_tables, &dc_tables, &ac_tables, &restart_interval, options, app14_color_transform, saw_jfif);
     return error.TruncatedStream;
+}
+
+/// The picture of a frame whose every scan tolerant decoding skipped: its
+/// coefficients stay zero (decodeScanT with an empty first scan).
+fn allScansSkipped(allocator: Allocator, data: []const u8, pos: usize, frame: *FrameInfo, quant: *[4]?[64]u16, dc: *[4]?huffman.HuffmanTable, ac: *[4]?huffman.HuffmanTable, restart_interval: *u32, options: DecodeOptions, app14_color_transform: cmyk_mod.ColorTransform, saw_jfif: bool) Error!types.Image {
+    const none: ScanSelection = .{ .count = 0, .comp = .{ 0, 0, 0, 0 }, .cs_pos = .{ 0, 0, 0, 0 } };
+    const tables: ScanTables = .{ .quant = quant, .dc = dc, .ac = ac, .restart_interval = restart_interval };
+    if (frame.precision == 12) return decodeScanT(12, allocator, data, pos, frame, none, tables, options, app14_color_transform, saw_jfif, true);
+    return decodeScanT(8, allocator, data, pos, frame, none, tables, options, app14_color_transform, saw_jfif, true);
 }
 
 // Shared spec primitive (also re-exported for arith_decode, which

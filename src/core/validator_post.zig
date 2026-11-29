@@ -263,6 +263,16 @@ pub fn finish(w: *Walk) Allocator.Error!void {
         }
     };
 
+    // A sequential scan naming a table no DHT defines gets finding 69 below,
+    // once the walk knows a DHT exists (so no K.3 fallback applies). Its data
+    // cannot be decoded: the codec check skips it, as it skips a scan with an
+    // invalid header, and judges the scans around it. Without this the
+    // decoder stopped there and the check added an untyped residue (51,
+    // "InvalidMarker", no offset) for a fault 69 already names.
+    if ((w.report.variant == .baseline_huffman or w.report.variant == .extended_huffman) and w.seen_dht) {
+        if (w.first_missing_sos) |at| try w.skip_scans.append(w.allocator, at);
+    }
+
     // ── Step 4: Codec-level integrity ──────────────────────────
     // SOF3 consumes Huffman syntax without pixels or recovery. Other supported
     // variants run the cleanroom decoder with `lenient = true` + FindingsSink.

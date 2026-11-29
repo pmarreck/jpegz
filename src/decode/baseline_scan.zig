@@ -168,7 +168,9 @@ pub fn decodeScanT(
     var scan_start = entropy_start;
     var coded: [4]bool = .{ false, false, false, false };
     var skipped = skipped_first;
-    while (true) {
+    // An empty first scan: every scan before the frame's end was skipped
+    // (tolerant decoding), so the picture is the zero coefficients.
+    while (scan.count > 0) {
         for (scan.comp[0..scan.count], scan.cs_pos[0..scan.count]) |ci, cs_pos| {
             if (coded[ci]) {
                 try emitFinding(options, .fail, .sos_component_mismatch, cs_pos,
