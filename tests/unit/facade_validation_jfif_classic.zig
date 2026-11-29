@@ -233,8 +233,100 @@ test "a repeated SOF is FAIL class except in a hierarchical stream" {
 		var found = false;
 		for (flagged.findings.items) |finding| {
 			if (finding.code == .duplicate_sof and finding.severity == .fail) found = true;
+			try std.testing.expect(finding.code != .missing_sof);
 		}
 		try std.testing.expect(found);
+	}
+}
+
+test "missing SOF emits 11 missing_sof (not duplicate_sof), while T.81 B.5 tables-only stream is exempt" {
+	const allocator = std.testing.allocator;
+	const pristine = @embedFile("fixtures/baseline_2x2_rgb.jpg");
+	const header = try jpegz.frameHeader(pristine);
+	const sof_len = std.mem.readInt(u16, pristine[header.sof_offset + 2 ..][0..2], .big);
+	const sof_end = header.sof_offset + 2 + sof_len;
+
+	// Case 1: destroyed SOF0 (zeroed bytes, matching tiffz's strip repro).
+	const zeroed = try allocator.dupe(u8, pristine);
+	defer allocator.free(zeroed);
+	@memset(zeroed[header.sof_offset..sof_end], 0);
+
+	// Case 2: clean marker chain with SOI + tables + SOS + EOI and no SOF.
+	const stripped = try std.mem.concat(allocator, u8, &.{ pristine[0..header.sof_offset], pristine[sof_end..] });
+	defer allocator.free(stripped);
+
+	for ([_][]const u8{ zeroed, stripped }) |sample| {
+		var rep = try jpegz.validate(allocator, sample);
+		defer rep.deinit(allocator);
+		try std.testing.expectEqual(jpegz.Severity.fail, rep.overall);
+		var missing_count: usize = 0;
+		for (rep.findings.items) |f| {
+			try std.testing.expect(f.code != .duplicate_sof);
+			if (f.code == .missing_sof) {
+				missing_count += 1;
+				try std.testing.expectEqual(@as(u32, 11), @intFromEnum(f.code));
+				try std.testing.expectEqual(jpegz.Severity.fail, f.severity);
+				try std.testing.expectEqual(@as(?u64, null), f.offset);
+				try std.testing.expect(!f.offset_is_exact);
+				try std.testing.expectEqualStrings("no SOF marker found", f.detail orelse "");
+			}
+		}
+		try std.testing.expectEqual(@as(usize, 1), missing_count);
+
+		var strict = try jpegz.validateAny(allocator, sample);
+		defer strict.deinit(allocator);
+		try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, strict.verdict);
+		var strict_missing: usize = 0;
+		for (strict.findings.items) |f| {
+			try std.testing.expect(f.code != .duplicate_sof);
+			if (f.code == .missing_sof) strict_missing += 1;
+		}
+		try std.testing.expectEqual(@as(usize, 1), strict_missing);
+	}
+
+	// Required exemption (validate 2026-11-29): T.81 B.5 abbreviated
+	// table-specification stream (SOI, DQT/DHT, EOI, no SOF, no SOS — TIFF
+	// JPEGTables tag 347) must never receive missing_sof.
+	const tables_only = try std.mem.concat(allocator, u8, &.{ pristine[0..header.sof_offset], &.{ 0xFF, 0xD9 } });
+	defer allocator.free(tables_only);
+	{
+		var rep = try jpegz.validate(allocator, tables_only);
+		defer rep.deinit(allocator);
+		try std.testing.expect(rep.overall.rank() < jpegz.Severity.warn.rank());
+		for (rep.findings.items) |f| {
+			try std.testing.expect(f.code != .missing_sof);
+			try std.testing.expect(f.code != .duplicate_sof);
+			try std.testing.expect(f.code != .truncated_stream);
+		}
+		var strict = try jpegz.validateAny(allocator, tables_only);
+		defer strict.deinit(allocator);
+		try std.testing.expect(strict.verdict != .corrupt);
+	}
+	// Pure minimal JPEGTables (SOI + 1-table DQT + EOI, no APP0) has no findings at all.
+	const minimal_tables = [_]u8{ 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00 } ++ ([_]u8{1} ** 64) ++ [_]u8{ 0xFF, 0xD9 };
+	{
+		var rep = try jpegz.validate(allocator, &minimal_tables);
+		defer rep.deinit(allocator);
+		try std.testing.expectEqual(jpegz.Severity.pass, rep.overall);
+		try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+	}
+
+	// Negative controls for the exemption: empty SOI+EOI (no tables),
+	// truncated SOI+DQT (no EOI), and damaged SOI+DQT+<zeros>+EOI all
+	// still report missing_sof.
+	const empty_soi_eoi = [_]u8{ 0xFF, 0xD8, 0xFF, 0xD9 };
+	const truncated_tables = pristine[0..header.sof_offset];
+	const damaged_tables = try std.mem.concat(allocator, u8, &.{ pristine[0..header.sof_offset], &.{ 0x00, 0x00, 0xFF, 0xD9 } });
+	defer allocator.free(damaged_tables);
+	for ([_][]const u8{ &empty_soi_eoi, truncated_tables, damaged_tables }) |bad| {
+		var rep = try jpegz.validate(allocator, bad);
+		defer rep.deinit(allocator);
+		var saw_missing = false;
+		for (rep.findings.items) |f| {
+			try std.testing.expect(f.code != .duplicate_sof);
+			if (f.code == .missing_sof and f.severity == .fail) saw_missing = true;
+		}
+		try std.testing.expect(saw_missing);
 	}
 }
 

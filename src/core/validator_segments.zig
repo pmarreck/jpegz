@@ -225,6 +225,7 @@ pub fn onDht(w: *Walk, s: Seg) Allocator.Error!void {
     const seg_body_start = s.seg_body_start;
     const seg_end = s.seg_end;
     w.seen_dht = true;
+    w.seen_tables = true;
     try w.dht_segments.append(w.allocator, .{ seg_body_start, seg_end });
     const bits_bytes: usize = 16;
     var hp: usize = seg_body_start;
@@ -268,6 +269,7 @@ pub fn onDht(w: *Walk, s: Seg) Allocator.Error!void {
 pub fn onDqt(w: *Walk, s: Seg) Allocator.Error!void {
     const seg_body_start = s.seg_body_start;
     const seg_end = s.seg_end;
+    w.seen_tables = true;
     var qp: usize = seg_body_start;
     while (qp < seg_end) {
         const pqtq = w.data[qp];
@@ -294,6 +296,7 @@ pub fn onDqt(w: *Walk, s: Seg) Allocator.Error!void {
 pub fn onDac(w: *Walk, s: Seg) Allocator.Error!void {
     const seg_body_start = s.seg_body_start;
     const seg_end = s.seg_end;
+    w.seen_tables = true;
     var dp: usize = seg_body_start;
     while (dp + 1 < seg_end) : (dp += 2) {
         const tctb = w.data[dp];

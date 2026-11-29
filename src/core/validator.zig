@@ -78,6 +78,7 @@ pub fn validate(allocator: Allocator, data: []const u8) Allocator.Error!Validati
     while (pos < data.len) {
         // Each marker starts with one or more 0xFF fill bytes.
         if (data[pos] != 0xFF) {
+            w.saw_marker_damage = true;
             try addFinding(&w.report, allocator, .fail, .bad_marker_length, pos, "expected 0xFF at marker start");
             // Parse past it (owner, 2026-11-28: "we need to parse everything
             // parseable"): the next marker is found by scanning, as libjpeg

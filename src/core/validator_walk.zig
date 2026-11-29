@@ -195,6 +195,12 @@ pub const Walk = struct {
     // first scan, and the first Td/Ta byte naming a table not yet defined.
     dht_defined: [2][4]bool = [2][4]bool{ .{ false, false, false, false }, .{ false, false, false, false } },
     seen_dht: bool = false,
+    // At least one table-specification segment (DHT, DQT or DAC) was seen,
+    // and whether the marker walk hit a non-0xFF damaged marker start. Used
+    // after the walk to recognize T.81 B.5 abbreviated table-specification
+    // streams (TIFF JPEGTables) and exempt them from missing_sof.
+    seen_tables: bool = false,
+    saw_marker_damage: bool = false,
     // DHT bodies, judged after the walk against the frame precision (a DHT
     // may precede the SOF).
     dht_segments: std.ArrayList([2]usize) = .empty,

@@ -106,6 +106,12 @@ pub const FindingCode = enum(u32) {
     // be a T.81 stream, which is exactly the guess the sniffer refuses to make.
     // Always paired with verdict `.indeterminate` — never `.corrupt`.
     unrecognized_container = 10,
+    // validate-assigned 2026-11-29. FAIL (verdict `.corrupt`), offset null,
+    // `offset_is_exact = false`, detail "no SOF marker found": an interchange
+    // or abbreviated image stream reached stream end with no SOF frame header.
+    // Exempts T.81 B.5 abbreviated table-specification streams (SOI, DQT/DHT/DAC,
+    // EOI, no frame and no scan, such as TIFF JPEGTables tag 347).
+    missing_sof = 11,
 
     // ── T.81 codec-specific (50..99) ─────────────────────────────
     invalid_sof_precision = 50,

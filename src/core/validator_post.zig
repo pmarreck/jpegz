@@ -177,10 +177,15 @@ pub fn finish(w: *Walk) Allocator.Error!void {
         }
     }
 
-    if (!w.seen_sof) {
-        try addFinding(&w.report, w.allocator, .fail, .duplicate_sof, null, "no SOF marker found");
+    // T.81 B.5 abbreviated table-specification stream (SOI, DQT/DHT/DAC, EOI,
+    // no frame and no scan — e.g. TIFF JPEGTables tag 347) is legal without a
+    // SOF or SOS (validate ruling, 2026-11-29).
+    const tables_only = w.seen_tables and !w.seen_sof and !w.seen_sos and w.seen_eoi and !w.saw_marker_damage;
+
+    if (!w.seen_sof and !tables_only) {
+        try addFinding(&w.report, w.allocator, .fail, .missing_sof, null, "no SOF marker found");
     }
-    if (!w.seen_sos) {
+    if (!w.seen_sos and !tables_only) {
         try addFinding(&w.report, w.allocator, .fail, .truncated_stream, null, "no SOS marker found before stream end");
     }
     if (!w.seen_eoi and !blockingFail(&w.report, w.nonblocking_fails)) {

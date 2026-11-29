@@ -55,6 +55,7 @@ pub const table = std.EnumArray(FindingCode, Entry).init(.{
 	.extraneous_bytes_before_marker = .{ .owner = .jpegz, .basis = .pre_registry, .commit = "3c19849", .date = "2026-05-15" },
 	.entropy_fill_bytes = .{ .owner = .jpegz, .basis = .pre_registry, .commit = "d44b558", .date = "2026-05-22" },
 	.unrecognized_container = .{ .owner = .jpegz, .basis = .no_record, .commit = "a94b102", .date = "2026-08-10" },
+	.missing_sof = .{ .owner = .jpegz, .basis = .{ .validate = "2026-11-29" }, .commit = null, .date = "2026-11-29" },
 	.invalid_sof_precision = .{ .owner = .jpegz, .basis = .pre_registry, .commit = "6629e2b", .date = "2026-05-04" },
 	.huffman_table_corrupt = .{ .owner = .jpegz, .basis = .pre_registry, .commit = "6629e2b", .date = "2026-05-04" },
 	.quantization_table_corrupt = .{ .owner = .jpegz, .basis = .pre_registry, .commit = "6629e2b", .date = "2026-05-04" },
