@@ -3,8 +3,10 @@
 # runs. Zig collects tests only from a test module's root file and from files
 # a `test { ... }` block in an already-collected file references, either as
 # `_ = @import("path.zig");` or as `_ = name;` where the same file declares
-# `const name = @import("path.zig");`. Roots are the src/ files build.zig
-# passes as `root_source_file = b.path(...)`.
+# `const name = @import("path.zig");`. Roots are the src/ files the build
+# names in build.zig and build_steps/, as `b.path("src/....zig")` or in a
+# table as `.root = "src/....zig"`: the test roots, and the library roots
+# besides.
 #
 # Usage: tools/check-test-reachability [REPO_ROOT]
 
@@ -52,10 +54,10 @@ declare -A reachable=()
 queue=()
 while IFS= read -r path; do
 	queue+=("$path")
-done < <(grep -o 'root_source_file = b.path("src/[^"]*\.zig")' build.zig | sed 's/.*b.path("\(.*\)")/\1/' | sort -u)
+done < <(grep -ohE '(b\.path\(|\.root = )"src/[^"]*\.zig"' build.zig build_steps/*.zig | grep -o 'src/[^"]*' | sort -u)
 
 if [ "${#queue[@]}" -eq 0 ]; then
-	echo "check-test-reachability: no src/ test roots found in build.zig" >&2
+	echo "check-test-reachability: no src/ test roots found in build.zig or build_steps/" >&2
 	exit 2
 fi
 
