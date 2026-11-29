@@ -1,6 +1,7 @@
 //! Sequential arithmetic decoding (SOF9): DAC parsing, the scan and its blocks.
 
 const std = @import("std");
+const segment_mod = @import("segment.zig");
 const Allocator = std.mem.Allocator;
 const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
@@ -36,7 +37,7 @@ pub fn decodeArithBaseline(
 
     while (pos + 1 < data.len) {
         const skip_start = pos;
-        while (pos < data.len and data[pos] != 0xFF) pos += 1;
+        pos = segment_mod.skipExtraneous(data, pos);
         if (pos > skip_start) {
             if (sink) |s| {
                 var buf: [96]u8 = undefined;

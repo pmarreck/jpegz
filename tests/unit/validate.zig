@@ -17,6 +17,7 @@ test {
     _ = @import("validate_data_faults.zig");
     _ = @import("validate_walker_rules.zig");
 	_ = @import("validate_tolerant_restart.zig");
+	_ = @import("validate_marker_resume.zig");
     _ = @import("validate_jp2_totality.zig");
     _ = @import("validate_known_defects.zig");
     _ = @import("validate_dnl_hierarchy.zig");

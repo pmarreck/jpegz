@@ -31,7 +31,7 @@ pub fn nextMarker(data: []const u8, pos: *usize, options: DecodeOptions) Error!?
     // Tolerate "extraneous bytes before marker" — djpeg/libjpeg-turbo
     // recover from this and so do we. Scan forward to the next 0xFF byte.
     const skip_start = pos.*;
-    while (pos.* < data.len and data[pos.*] != 0xFF) pos.* += 1;
+    pos.* = @import("segment.zig").skipExtraneous(data, pos.*);
     if (pos.* > skip_start) {
         if (options.findings_sink) |sink| {
             // Mirror libjpeg's "Corrupt JPEG data: N extraneous bytes

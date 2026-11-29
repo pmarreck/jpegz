@@ -79,7 +79,18 @@ pub fn validate(allocator: Allocator, data: []const u8) Allocator.Error!Validati
         // Each marker starts with one or more 0xFF fill bytes.
         if (data[pos] != 0xFF) {
             try addFinding(&w.report, allocator, .fail, .bad_marker_length, pos, "expected 0xFF at marker start");
-            return w.report;
+            // Parse past it (owner, 2026-11-28: "we need to parse everything
+            // parseable"): the next marker is found by scanning, as libjpeg
+            // and the decoders do, and the walk goes on from there. RSTs only
+            // occur inside entropy data, so the scan passes them: they belong
+            // to a scan whose header was lost, and one damage stays one
+            // finding.
+            var next = pos + 1;
+            while (next + 1 < data.len and !(data[next] == 0xFF and data[next + 1] != 0x00 and data[next + 1] != 0xFF and !(data[next + 1] >= 0xD0 and data[next + 1] <= 0xD7))) next += 1;
+            if (next + 1 >= data.len) return w.report;
+            w.nonblocking_fails += 1;
+            pos = next;
+            continue;
         }
         // Skip fill bytes (0xFF padding).
         while (pos < data.len and data[pos] == 0xFF) pos += 1;

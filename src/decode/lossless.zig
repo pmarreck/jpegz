@@ -27,6 +27,7 @@
 //! Reference: ITU-T T.81 §H.1 (Lossless mode, Annex H).
 
 const std = @import("std");
+const segment_mod = @import("segment.zig");
 const Allocator = std.mem.Allocator;
 const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
@@ -106,7 +107,7 @@ pub fn decodeWithOptions(allocator: Allocator, data: []const u8, options: Decode
         // 0xFF; emit a warn finding (libjpeg JWRN_EXTRANEOUS_DATA
         // parity) when a sink is attached.
         const skip_start = pos;
-        while (pos < data.len and data[pos] != 0xFF) pos += 1;
+        pos = segment_mod.skipExtraneous(data, pos);
         if (pos > skip_start) {
             if (options.findings_sink) |sink| {
                 var buf: [96]u8 = undefined;
