@@ -129,6 +129,15 @@ pub fn reportEntropyBoundary(
 /// non-RST marker (DNL, premature SOF) still hard-fails so callers see real
 /// end-of-scan signals instead of pixel garbage. `base` is the file offset of
 /// `br.data[0]`.
+/// What a restart boundary found.
+pub const Resynced = enum {
+    /// The next interval starts at the reader.
+    next_interval,
+    /// A marker other than an RST ends the scan's data (tolerant decoding
+    /// only); its later intervals are abandoned.
+    data_ended,
+};
+
 pub fn handleRstResync(
     br: *bitstream.BitReader,
     base: usize,
@@ -137,7 +146,7 @@ pub fn handleRstResync(
     mcus_since_rst: *u32,
     options: DecodeOptions,
     truncation_seen: *bool,
-) errors.DecodeError!void {
+) errors.DecodeError!Resynced {
     // Preserve opt-in pixel recovery, but never hide discarded entropy from
     // a validator. Check a copy so lenient resynchronization retains its input.
     var boundary = br.*;
@@ -152,7 +161,7 @@ pub fn handleRstResync(
                 mcus_since_rst.* = 0;
                 expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
                 truncation_seen.* = false;
-                return;
+                return .next_interval;
             }
         } else {
             try reportEntropyBoundary(&boundary, err, base, options,
@@ -180,7 +189,7 @@ pub fn handleRstResync(
             prev_dc.* = .{ 0, 0, 0, 0 };
             mcus_since_rst.* = 0;
             expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
-            return;
+            return .next_interval;
         }
         return fail("rst_no_marker_seen", error.InvalidMarker);
     }
@@ -211,7 +220,7 @@ pub fn handleRstResync(
                     mcus_since_rst.* = 0;
                     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
                     truncation_seen.* = false;
-                    return;
+                    return .next_interval;
                 },
                 // One or two behind: a stale marker. Skip to the next one and
                 // decide again.
@@ -231,7 +240,16 @@ pub fn handleRstResync(
         if (br.marker_byte == 0xD9) {
             try emitFinding(options, .fail, .truncated_stream, base + br.byte_pos,
                 "EOI where a restart marker and further restart intervals belong");
+            if (options.lenient) return .data_ended;
             return fail("rst_eoi_truncation", error.TruncatedStream);
+        }
+        // Another marker where an RST belongs ends the scan's data in a
+        // tolerant decode (56, as in the SOF3 walk); the picture is kept.
+        if (options.lenient and !got_rst and br.marker_byte != 0xDC) {
+            var buf: [64]u8 = undefined;
+            try emitFinding(options, .fail, .restart_marker_missing, base + br.byte_pos,
+                std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ br.marker_byte, expected_rst.* - 0xD0 }) catch buf[0..0]);
+            return .data_ended;
         }
         return fail("rst_wrong_marker", error.InvalidMarker);
     }
@@ -244,6 +262,7 @@ pub fn handleRstResync(
     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
     br.skipPastMarker();
     truncation_seen.* = false;
+    return .next_interval;
 }
 
 /// JPEG zig-zag scan order (T.81 Figure A.6). Maps zig-zag index

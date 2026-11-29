@@ -456,6 +456,21 @@ fn decodeScan(
                         rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
                         rst.samples_since = 0;
                         rst.force_initial = true;
+                    } else if (options.lenient and br.marker_byte != 0xDC) {
+                        // Another marker where an RST belongs ends the scan's
+                        // data (56, as in the SOF3 walk): its later intervals are
+                        // abandoned and the picture is kept.
+                        if (options.findings_sink) |sink| {
+                            var buf: [64]u8 = undefined;
+                            if (br.marker_byte == 0xD9) {
+                                try sink.emitExact(.fail, .truncated_stream, entropy_start + br.byte_pos, "EOI where a restart marker and further restart intervals belong");
+                            } else try sink.emitExact(.fail, .restart_marker_missing, entropy_start + br.byte_pos, std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ br.marker_byte, rst.expected_rst - 0xD0 }) catch buf[0..0]);
+                        }
+                        abandoned = true;
+                        watch.stopped = true;
+                        rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
+                        rst.samples_since = 0;
+                        rst.force_initial = true;
                     } else {
                         return error.InvalidMarker;
                     }

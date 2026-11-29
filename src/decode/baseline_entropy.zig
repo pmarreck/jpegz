@@ -68,9 +68,20 @@ fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, expe
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;
     }
-    try handleRstResync(br, base, expected_rst, prev_dc, mcus_since_rst, options, &state.truncation_seen);
-    state.abandoned = false;
-    interval_start.* = base + br.byte_pos;
+    switch (try handleRstResync(br, base, expected_rst, prev_dc, mcus_since_rst, options, &state.truncation_seen)) {
+        .next_interval => {
+            state.abandoned = false;
+            interval_start.* = base + br.byte_pos;
+        },
+        // The scan's data ended at another marker: its later intervals are
+        // abandoned, and not judged.
+        .data_ended => {
+            state.abandoned = true;
+            state.watch.stopped = true;
+            mcus_since_rst.* = 0;
+            expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+        },
+    }
 }
 
 /// The rest of the scan is not decoded: its blocks stay zero.

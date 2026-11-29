@@ -34,7 +34,7 @@ fn handleRestart(
     eob_run: *u32,
     expected_rst: *u8,
     recovery: *ScanRecovery,
-) Error!void {
+) Error!bool {
     const options = recovery.options;
     var zero_padding = false;
     if (!recovery.truncated) {
@@ -74,7 +74,7 @@ fn handleRestart(
                 if (try restart_resync.trailingBytes(br, base, expected_rst.*, t, options.findings_sink)) {
                     prev_dc.* = .{ 0, 0, 0 };
                     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
-                    return;
+                    return false;
                 }
             };
         }
@@ -92,7 +92,7 @@ fn handleRestart(
             prev_dc.* = .{ 0, 0, 0 };
             eob_run.* = 0;
             expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
-            return;
+            return false;
         }
         return error.InvalidMarker;
     }
@@ -116,7 +116,7 @@ fn handleRestart(
                     prev_dc.* = .{ 0, 0, 0 };
                     eob_run.* = 0;
                     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
-                    return;
+                    return false;
                 },
                 // One or two behind: stale. Skip to the next marker.
                 .behind => {
@@ -132,6 +132,18 @@ fn handleRestart(
                 .take => break,
             }
         }
+        // Another marker where an RST belongs ends the scan's data in a
+        // tolerant decode, as on the sequential path; the picture is kept.
+        if (options.lenient and !got_rst and br.marker_byte != 0xDC) {
+            if (options.findings_sink) |sink| {
+                var buf: [64]u8 = undefined;
+                if (br.marker_byte == 0xD9) {
+                    try sink.emitExact(.fail, .truncated_stream, base + br.byte_pos, "EOI where a restart marker and further restart intervals belong");
+                } else try sink.emitExact(.fail, .restart_marker_missing, base + br.byte_pos, std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ br.marker_byte, expected_rst.* - 0xD0 }) catch buf[0..0]);
+            }
+            expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+            return true;
+        }
         return error.InvalidMarker;
     }
     if (!br.marker_seen) return error.TruncatedStream;
@@ -140,6 +152,7 @@ fn handleRestart(
     eob_run.* = 0;
     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
     br.skipPastMarker();
+    return false;
 }
 
 pub const ScanRecovery = struct {
@@ -205,7 +218,15 @@ fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, prev
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;
     }
-    try handleRestart(br, base, prev_dc, eob_run, expected_rst, recovery);
+    if (try handleRestart(br, base, prev_dc, eob_run, expected_rst, recovery)) {
+        // The scan's data ended at another marker: its later intervals are
+        // abandoned, not judged, and leave the band incomplete.
+        recovery.abandoned = true;
+        recovery.abandoned_any = true;
+        recovery.truncated = true;
+        recovery.watch.stopped = true;
+        return;
+    }
     recovery.truncated = false;
     recovery.abandoned = false;
     interval_start.* = base + br.byte_pos;

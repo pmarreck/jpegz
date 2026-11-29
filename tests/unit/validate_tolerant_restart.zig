@@ -120,7 +120,8 @@ test "a scan whose data ends early is not taken for a damaged table" {
     // named the Huffman table).
     const allocator = std.testing.allocator;
     {
-        // SOF3 validation: EOI where an RST belongs is 56, and nothing else.
+        // SOF3 validation: EOI where an RST belongs is a truncation, as on
+        // the sequential path, and nothing else.
         const data = try withHeight(allocator, @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg"), 8192);
         defer allocator.free(data);
         var report = try jpegz.validate(allocator, data);
@@ -128,7 +129,10 @@ test "a scan whose data ends early is not taken for a damaged table" {
         errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
         try std.testing.expectEqual(@as(usize, 0), stops(report.findings.items));
         try std.testing.expectEqual(@as(usize, 1), fails(report.findings.items));
-        for (report.findings.items) |f| if (f.severity == .fail) try std.testing.expectEqual(jpegz.FindingCode.restart_marker_missing, f.code);
+        for (report.findings.items) |f| if (f.severity == .fail) {
+            try std.testing.expectEqual(jpegz.FindingCode.truncated_stream, f.code);
+            try std.testing.expectEqualStrings("EOI where a restart marker and further restart intervals belong", f.detail.?);
+        };
     }
     {
         // Sequential: the last interval with data is damaged at its start,
@@ -203,5 +207,45 @@ test "a cut-out RST is one 56 where it belongs, and every interval still decodes
         var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true });
         defer got.deinit(allocator);
         try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+    }
+}
+
+test "a frame that claims more lines than its data holds keeps its picture" {
+    // The frame claims 512 lines; the data codes the first 64 or 128, then
+    // EOI (or the next scan's DHT) stands where an RST belongs. A tolerant
+    // decode records that once per scan, abandons the intervals after it
+    // and gives the picture; the decoders used to fail the whole decode.
+    // Sequential and lossless rows above the end match the clean file's.
+    const allocator = std.testing.allocator;
+    const Case = struct { data: []const u8, rows: usize, exact_rows: bool };
+    for ([_]Case{
+        .{ .data = @embedFile("fixtures/baseline_128x128_dri4.jpg"), .rows = 128, .exact_rows = true },
+        .{ .data = @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg"), .rows = 64, .exact_rows = true },
+        // Progressive: a band abandoned anywhere leaves later refinements
+        // not judged, so only the picture's existence is checked.
+        .{ .data = @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"), .rows = 64, .exact_rows = false },
+    }, 0..) |c, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        const data = try withHeight(allocator, c.data, 512);
+        defer allocator.free(data);
+        if (jpegz.decode(allocator, data)) |img| {
+            var i = img;
+            i.deinit(allocator);
+            return error.TestExpectedStrictFailure;
+        } else |_| {}
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = &sink });
+        defer got.deinit(allocator);
+        errdefer for (sink.items()) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+        try std.testing.expectEqual(@as(u32, 512), got.height);
+        try std.testing.expectEqual(@as(usize, 0), stops(sink.items()));
+        var ended: usize = 0;
+        for (sink.items()) |f| ended += @intFromBool(f.code == .truncated_stream or f.code == .restart_marker_missing);
+        try std.testing.expect(ended >= 1);
+        if (!c.exact_rows) continue;
+        var clean = try jpegz.decode(allocator, c.data);
+        defer clean.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels[0..clean.pixels.len]);
     }
 }

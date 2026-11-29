@@ -105,9 +105,12 @@ pub const Walk = struct {
             if (m == 0xdc) return error.NotImplemented;
             self.faulted = true;
             if (!isRst(m)) {
-                // As on the sequential path, another marker is 56: the scan's
-                // data ends here, and its later intervals stay abandoned.
-                try self.sink.emitExact(.fail, .restart_marker_missing, self.start + br.byte_pos, std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ m, self.expected - 0xd0 }) catch buf[0..0]);
+                // As on the sequential path, EOI is a truncation and another
+                // marker 56: the scan's data ends here, and its later
+                // intervals stay abandoned.
+                if (m == 0xd9) {
+                    try self.sink.emitExact(.fail, .truncated_stream, self.start + br.byte_pos, "EOI where a restart marker and further restart intervals belong");
+                } else try self.sink.emitExact(.fail, .restart_marker_missing, self.start + br.byte_pos, std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ m, self.expected - 0xd0 }) catch buf[0..0]);
                 self.abandoned = true;
                 self.expected = nextRst(self.expected);
                 return;
