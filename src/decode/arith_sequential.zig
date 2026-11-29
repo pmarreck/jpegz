@@ -5,6 +5,8 @@ const segment_mod = @import("segment.zig");
 const Allocator = std.mem.Allocator;
 const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
+const scan_fault = @import("scan_fault.zig");
+const skip = @import("progressive_skip.zig");
 const arith_coder = @import("arith_coder.zig");
 const baseline = @import("baseline.zig");
 const progressive = @import("progressive.zig");
@@ -31,6 +33,8 @@ pub fn decodeArithBaseline(
     var dac_dc_L: [4]u8 = .{ 0, 0, 0, 0 };
     var dac_dc_U: [4]u8 = .{ 1, 1, 1, 1 };
     var dac_ac_K: [4]u8 = .{ 5, 5, 5, 5 };
+    // Tolerant decoding skipped the scan (an invalid header).
+    var skipped = false;
 
     // SOS-component table assignments (DC/AC table per component in
     // SOS order). Stored on the FrameInfo for the entropy loop to read.
@@ -56,7 +60,10 @@ pub fn decodeArithBaseline(
         }
         pos += 2;
         switch (marker) {
-            0xD9 => return error.TruncatedStream,
+            0xD9 => {
+                if (skipped) return skippedFrame(allocator, data, pos, options, &frame.?, &quant_tables, &dac_dc_L, &dac_dc_U, &dac_ac_K, restart_interval);
+                return error.TruncatedStream;
+            },
             0xC9 => { // SOF9
                 frame = try baseline.parseSof(data, pos);
                 if (frame.?.precision != 8) return error.NotImplemented;
@@ -70,7 +77,7 @@ pub fn decodeArithBaseline(
                 pos += baseline.parseSegmentLength(data, pos);
             },
             0xCC => { // DAC — Define Arithmetic Conditioning (T.81 §B.2.4.3)
-                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K);
+                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K, options);
                 pos += baseline.parseSegmentLength(data, pos);
             },
             0xDD => { // DRI
@@ -81,7 +88,20 @@ pub fn decodeArithBaseline(
             },
             0xDA => { // SOS
                 if (frame == null) return error.InvalidMarker;
-                const scan = try baseline.parseSos(data, pos, &frame.?);
+                const scan = baseline.parseSos(data, pos, &frame.?) catch |err| {
+                    // Tolerant decoding records the header fault and keeps
+                    // going past the scan (owner, 2026-11-28), as the
+                    // Huffman paths do.
+                    if (err == error.InvalidMarker and options.lenient) {
+                        if (scan_fault.diagnose(data, pos, &frame.?, .sequential)) |fault| {
+                            try scan_fault.emit(options.findings_sink, &fault);
+                            skipped = true;
+                            pos = skip.entropyEnd(data, skip.headerEnd(data, pos));
+                            continue;
+                        }
+                    }
+                    return err;
+                };
                 // The SOF9 path decodes one interleaved scan; split-component frames stay out of scope.
                 if (scan.count != frame.?.num_components) return error.InvalidMarker;
                 const sos_at = pos - 2;
@@ -98,13 +118,23 @@ pub fn decodeArithBaseline(
                     &dac_dc_U,
                     &dac_ac_K,
                     restart_interval,
+                    false,
                 );
             },
             0x01, 0xD0...0xD7 => continue,
             else => pos += baseline.parseSegmentLength(data, pos),
         }
     }
+    // The data ended after a skipped scan, as at EOI above.
+    if (skipped) return skippedFrame(allocator, data, pos, options, &frame.?, &quant_tables, &dac_dc_L, &dac_dc_U, &dac_ac_K, restart_interval);
     return error.TruncatedStream;
+}
+
+/// The picture of a frame whose scan tolerant decoding skipped: its
+/// coefficients stay zero. (The frame exists: a scan is only skipped after
+/// its SOF.)
+fn skippedFrame(allocator: Allocator, data: []const u8, pos: usize, options: DecodeOptions, frame: *const baseline.FrameInfo, quant_tables: *const [4]?[64]u16, dac_dc_L: *const [4]u8, dac_dc_U: *const [4]u8, dac_ac_K: *const [4]u8, restart_interval: u32) Error!types.Image {
+    return decodeScanSof9(allocator, data[pos..], pos, pos, options, frame, quant_tables, dac_dc_L, dac_dc_U, dac_ac_K, restart_interval, true);
 }
 
 /// Parse a DAC segment (T.81 §B.2.4.3). Each conditioning entry: one
@@ -117,22 +147,35 @@ pub fn parseDac(
     dc_L: *[4]u8,
     dc_U: *[4]u8,
     ac_K: *[4]u8,
+    options: DecodeOptions,
 ) Error!void {
     const seg_len = baseline.parseSegmentLength(data, pos);
     if (seg_len < 4 or pos + seg_len > data.len) return error.TruncatedStream;
+    var reported = false;
     var i: usize = 2;
     while (i + 1 < seg_len) : (i += 2) {
         const tc_tb = data[pos + i];
         const cs = data[pos + i + 1];
         const tc: u8 = tc_tb >> 4;
         const tb: u8 = tc_tb & 0x0F;
-        if (tb >= 4) return error.InvalidMarker;
+        if (tb >= 4 or tc > 1) {
+            if (!options.lenient) return error.InvalidMarker;
+            // Tolerant decoding (owner, 2026-11-28): no valid scan can
+            // name this destination, so the entry is recorded (the first
+            // in the segment, as validation's marker walk does) and
+            // ignored, and the rest of the segment still applies.
+            if (!reported) if (options.findings_sink) |s| {
+                try s.emitExact(.fail, .arithmetic_table_corrupt, pos + i, "DAC Tc must be 0 or 1 and Tb must be 0..3");
+            };
+            reported = true;
+            continue;
+        }
         if (tc == 0) {
             dc_L[tb] = cs & 0x0F;
             dc_U[tb] = cs >> 4;
-        } else if (tc == 1) {
+        } else {
             ac_K[tb] = cs;
-        } else return error.InvalidMarker;
+        }
     }
 }
 
@@ -150,6 +193,7 @@ fn decodeScanSof9(
     dac_dc_U: *const [4]u8,
     dac_ac_K: *const [4]u8,
     restart_interval: u32,
+    skipped: bool,
 ) Error!types.Image {
     const channels: u8 = frame.num_components;
     const width: u32 = frame.width;
@@ -221,69 +265,73 @@ fn decodeScanSof9(
         }
     }
 
-    // ── Phase 1: arithmetic entropy decode → coef_buf ─────────
-    var state = arith_coder.ScanState.init(data);
-    // Apply DAC conditioning (defaults already set inside ScanState.init).
-    state.arith_dc_L = dac_dc_L.*;
-    state.arith_dc_U = dac_dc_U.*;
-    state.arith_ac_K = dac_ac_K.*;
+    // A scan tolerant decoding skipped (its header names no valid table
+    // destination) codes nothing: its coefficients stay zero.
+    if (!skipped) {
+        // ── Phase 1: arithmetic entropy decode → coef_buf ─────────
+        var state = arith_coder.ScanState.init(data);
+        // Apply DAC conditioning (defaults already set inside ScanState.init).
+        state.arith_dc_L = dac_dc_L.*;
+        state.arith_dc_U = dac_dc_U.*;
+        state.arith_ac_K = dac_ac_K.*;
 
-    var mcus_since_rst: u32 = 0;
-    var expected_rst: u8 = 0xD0;
-    var interval_start: usize = if (restart_interval > 0) base else sos_at;
-    // Tolerant decoding: after a fault (reported) the rest of its interval,
-    // or without restarts the rest of the scan, is abandoned, and decoding
-    // resumes after the next RST; no RST where one belongs ends the scan's
-    // data. Abandoned blocks keep zero coefficients.
-    var abandoned = false;
-    var ended = false;
-    var mcu_y: u32 = 0;
-    mcus: while (mcu_y < mcu_rows) : (mcu_y += 1) {
-        var mcu_x: u32 = 0;
-        while (mcu_x < mcu_cols) : (mcu_x += 1) {
-            // RST handling (T.81 §F.2.4.2). On RST boundary: reset stats
-            // + DC predictors + Q-coder over remaining bytes; advance past
-            // the marker byte (Q-coder already consumed the marker into
-            // `marker_byte`, leaving pos *past* it).
-            if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                const seg = try finishSegment(&state.qcoder, base, .interval, &expected_rst, options, abandoned);
-                if (seg.ended) {
-                    ended = true;
-                    break :mcus;
+        var mcus_since_rst: u32 = 0;
+        var expected_rst: u8 = 0xD0;
+        var interval_start: usize = if (restart_interval > 0) base else sos_at;
+        // Tolerant decoding: after a fault (reported) the rest of its interval,
+        // or without restarts the rest of the scan, is abandoned, and decoding
+        // resumes after the next RST; no RST where one belongs ends the scan's
+        // data. Abandoned blocks keep zero coefficients.
+        var abandoned = false;
+        var ended = false;
+        var mcu_y: u32 = 0;
+        mcus: while (mcu_y < mcu_rows) : (mcu_y += 1) {
+            var mcu_x: u32 = 0;
+            while (mcu_x < mcu_cols) : (mcu_x += 1) {
+                // RST handling (T.81 §F.2.4.2). On RST boundary: reset stats
+                // + DC predictors + Q-coder over remaining bytes; advance past
+                // the marker byte (Q-coder already consumed the marker into
+                // `marker_byte`, leaving pos *past* it).
+                if (restart_interval > 0 and mcus_since_rst == restart_interval) {
+                    const seg = try finishSegment(&state.qcoder, base, .interval, &expected_rst, options, abandoned);
+                    if (seg.ended) {
+                        ended = true;
+                        break :mcus;
+                    }
+                    interval_start = seg.at + 2;
+                    state.resetForRestart();
+                    mcus_since_rst = 0;
+                    abandoned = false;
                 }
-                interval_start = seg.at + 2;
-                state.resetForRestart();
-                mcus_since_rst = 0;
-                abandoned = false;
-            }
 
-            var ci: usize = 0;
-            mcu: while (!abandoned and ci < channels) : (ci += 1) {
-                const comp = &frame.components[ci];
-                const blocks_v_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.v_factor);
-                const blocks_h_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.h_factor);
-                var block_v: u32 = 0;
-                while (block_v < blocks_v_per_mcu) : (block_v += 1) {
-                    var block_h: u32 = 0;
-                    while (block_h < blocks_h_per_mcu) : (block_h += 1) {
-                        const block_idx_x: u32 = mcu_x * blocks_h_per_mcu + block_h;
-                        const block_idx_y: u32 = mcu_y * blocks_v_per_mcu + block_v;
-                        const linear: usize = (@as(usize, block_idx_y) * @as(usize, blocks_w[ci]) + @as(usize, block_idx_x)) * 64;
-                        const out_slot: *[64]i32 = coef_buf[ci][linear..][0..64];
-                        decodeBlockSof9(&state, ci, comp, quant_tables, out_slot) catch |err| {
-                            if (err == error.BackendError) try reportFault(&state, interval_start, restart_interval > 0, options);
-                            if (!options.lenient or err != error.BackendError) return err;
-                            abandoned = true;
-                            break :mcu;
-                        };
+                var ci: usize = 0;
+                mcu: while (!abandoned and ci < channels) : (ci += 1) {
+                    const comp = &frame.components[ci];
+                    const blocks_v_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.v_factor);
+                    const blocks_h_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.h_factor);
+                    var block_v: u32 = 0;
+                    while (block_v < blocks_v_per_mcu) : (block_v += 1) {
+                        var block_h: u32 = 0;
+                        while (block_h < blocks_h_per_mcu) : (block_h += 1) {
+                            const block_idx_x: u32 = mcu_x * blocks_h_per_mcu + block_h;
+                            const block_idx_y: u32 = mcu_y * blocks_v_per_mcu + block_v;
+                            const linear: usize = (@as(usize, block_idx_y) * @as(usize, blocks_w[ci]) + @as(usize, block_idx_x)) * 64;
+                            const out_slot: *[64]i32 = coef_buf[ci][linear..][0..64];
+                            decodeBlockSof9(&state, ci, comp, quant_tables, out_slot) catch |err| {
+                                if (err == error.BackendError) try reportFault(&state, interval_start, restart_interval > 0, options);
+                                if (!options.lenient or err != error.BackendError) return err;
+                                abandoned = true;
+                                break :mcu;
+                            };
+                        }
                     }
                 }
+                mcus_since_rst += 1;
             }
-            mcus_since_rst += 1;
         }
-    }
 
-    if (!ended) _ = try finishSegment(&state.qcoder, base, .scan_end, &expected_rst, options, abandoned);
+        if (!ended) _ = try finishSegment(&state.qcoder, base, .scan_end, &expected_rst, options, abandoned);
+    }
 
     // ── Phase 2: IDCT each block into its component plane ─────
     {

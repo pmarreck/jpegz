@@ -16,6 +16,7 @@ const reportFault = @import("arith_decode.zig").reportFault;
 const finishSegment = @import("arith_decode.zig").finishSegment;
 const Seg = @import("arith_decode.zig").Seg;
 const parseDac = @import("arith_sequential.zig").parseDac;
+const nextMarker = @import("baseline_markers.zig").nextMarker;
 
 pub fn decodeArithProgressive(allocator: Allocator, data: []const u8, options: DecodeOptions) Error!types.Image {
     var pos: usize = 2;
@@ -46,11 +47,10 @@ pub fn decodeArithProgressive(allocator: Allocator, data: []const u8, options: D
     }
 
     while (pos + 1 < data.len and !saw_eoi) {
-        if (data[pos] != 0xFF) return error.InvalidMarker;
-        while (pos + 1 < data.len and data[pos + 1] == 0xFF) pos += 1;
-        if (pos + 1 >= data.len) return error.TruncatedStream;
-        const marker = data[pos + 1];
-        pos += 2;
+        // Extraneous bytes before a marker are reported and skipped, and
+        // fill bytes collapsed, as on the other DCT paths (T.81 B.1.1.2:
+        // markers are self-synchronizing).
+        const marker = (try nextMarker(data, &pos, .{ .findings_sink = options.findings_sink })) orelse continue;
         color_signals.observe(marker, data, pos);
 
         switch (marker) {
@@ -93,7 +93,7 @@ pub fn decodeArithProgressive(allocator: Allocator, data: []const u8, options: D
                 pos += progressive.parseSegmentLength(data, pos);
             },
             0xCC => { // DAC
-                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K);
+                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K, options);
                 pos += progressive.parseSegmentLength(data, pos);
             },
             0xDD => { // DRI

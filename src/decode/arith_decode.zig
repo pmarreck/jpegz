@@ -299,7 +299,7 @@ pub fn dumpCoefsSof9(allocator: Allocator, data: []const u8) Error!CoefDump {
                 pos += baseline.parseSegmentLength(data, pos);
             },
             0xCC => {
-                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K);
+                try parseDac(data, pos, &dac_dc_L, &dac_dc_U, &dac_ac_K, .{});
                 pos += baseline.parseSegmentLength(data, pos);
             },
             0xDD => {

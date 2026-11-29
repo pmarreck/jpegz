@@ -22,6 +22,7 @@ test {
     _ = @import("decode_table_damage.zig");
     _ = @import("decode_table_damage_scan_end.zig");
     _ = @import("decode_tableless_scan.zig");
+    _ = @import("decode_arith_tolerant_markers.zig");
     _ = @import("decode_tolerant_lossless.zig");
     _ = @import("decode_arith_tolerant.zig");
     _ = @import("decode_public_findings.zig");
