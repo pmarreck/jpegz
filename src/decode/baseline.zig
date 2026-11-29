@@ -142,18 +142,27 @@ pub fn handleRstResync(
     // a validator. Check a copy so lenient resynchronization retains its input.
     var boundary = br.*;
     if (boundary.finishHuffmanSegment()) |_| {} else |err| {
-        try reportEntropyBoundary(&boundary, err, base, options,
-            "invalid Huffman entropy or padding at restart boundary");
-        if (!options.lenient and err != error.PaddingZeroBits)
-            return fail("rst_entropy_boundary", error.BackendError);
-        // Like libjpeg, skip whole extraneous bytes to the marker (already
-        // reported as FAIL 8) and resynchronize there.
-        if (err == error.InvalidEntropyBoundary) if (boundary.trailingBytesAfterPadding()) |trailing| {
-            br.byte_pos = trailing.marker_at;
-        };
-        // Data left before the expected RST belongs to this interval
-        // (restart_resync.zig).
-        if (options.lenient) try restart_resync.toExpectedRst(br, base, expected_rst.*, err == error.PaddingZeroBits, options.findings_sink);
+        const trailing = if (err == error.InvalidEntropyBoundary) boundary.trailingBytesAfterPadding() else null;
+        if (options.lenient and trailing != null) {
+            // Whole bytes after valid padding: extraneous when the expected
+            // RST follows them (FAIL 8, skipped as libjpeg does); otherwise
+            // that RST is missing and they are the next interval (56).
+            if (try restart_resync.trailingBytes(br, base, expected_rst.*, trailing.?, options.findings_sink)) {
+                prev_dc.* = .{ 0, 0, 0, 0 };
+                mcus_since_rst.* = 0;
+                expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+                truncation_seen.* = false;
+                return;
+            }
+        } else {
+            try reportEntropyBoundary(&boundary, err, base, options,
+                "invalid Huffman entropy or padding at restart boundary");
+            if (!options.lenient and err != error.PaddingZeroBits)
+                return fail("rst_entropy_boundary", error.BackendError);
+            // Data left before the expected RST belongs to this interval
+            // (restart_resync.zig).
+            if (options.lenient) try restart_resync.toExpectedRst(br, base, expected_rst.*, err == error.PaddingZeroBits, options.findings_sink);
+        }
     }
     // Force the reader to look ahead for the marker — the bit
     // buffer may still hold padding bits that haven't triggered a

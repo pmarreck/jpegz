@@ -81,7 +81,10 @@ pub const Walk = struct {
             self.expected = nextRst(self.expected);
             return;
         }
-        if (!self.abandoned) try self.close(br, self.expected, "invalid lossless Huffman entropy at restart boundary");
+        if (!self.abandoned and try self.close(br, self.expected, "invalid lossless Huffman entropy at restart boundary")) {
+            self.expected = nextRst(self.expected);
+            return self.begin(br, false);
+        }
         try self.openInterval(br);
     }
 
@@ -141,32 +144,40 @@ pub const Walk = struct {
     /// bytes after valid padding are skipped (FAIL 8, as libjpeg skips
     /// them), and other data before the marker that closes this data is
     /// too (`expected`, null at a scan's end; restart_resync.zig).
-    fn close(self: *Walk, br: *BitReader, expected: ?u8, generic: []const u8) Error!void {
+    /// True when the expected RST is missing and the bytes after the
+    /// padding are the next interval's: the reader is at them.
+    fn close(self: *Walk, br: *BitReader, expected: ?u8, generic: []const u8) Error!bool {
         var probe = br.*;
         const err = if (probe.finishHuffmanSegment()) |_| {
             br.* = probe;
-            return;
+            return false;
         } else |e| e;
-        const trailing = if (err == error.InvalidEntropyBoundary) br.trailingBytesAfterPadding() else null;
-        if (zeroPadMarker(br, err, self.start, self.sink)) |_| return else |e| switch (e) {
+        // Whole bytes after valid padding: extraneous when the marker after
+        // them closes this data (FAIL 8, skipped as libjpeg does); otherwise
+        // the expected RST is missing and they are the next interval (56).
+        if (err == error.InvalidEntropyBoundary) if (br.trailingBytesAfterPadding()) |t| {
+            self.faulted = true;
+            return restart_resync.trailingBytes(br, self.start, expected, t, self.sink);
+        };
+        if (zeroPadMarker(br, err, self.start, self.sink)) |_| return false else |e| switch (e) {
             error.BackendError, error.TruncatedStream => {},
             else => return e,
         }
         self.faulted = true;
-        // zeroPadMarker records every boundary fault but data left with no
-        // whole bytes after valid padding, which gets the generic FAIL.
-        if (err == error.InvalidEntropyBoundary and trailing == null) {
+        // zeroPadMarker records the padding faults; other leftover data gets
+        // the generic FAIL.
+        if (err == error.InvalidEntropyBoundary) {
             try self.sink.emit(.fail, .huffman_table_corrupt, @intCast(self.start + br.byte_pos), generic);
         }
-        if (trailing) |t| br.byte_pos = t.marker_at;
         try restart_resync.toExpectedRst(br, self.start, expected, err == error.PaddingZeroBits, self.sink);
         br.seekToMarker();
+        return false;
     }
 
     /// After the scan's last MCU: the marker that ends its data. An RST
     /// there is 57; the walk then moves to the scan's end.
     pub fn end(self: *Walk, br: *BitReader) Error!void {
-        if (!self.abandoned) try self.close(br, null, "invalid lossless Huffman entropy at scan end");
+        if (!self.abandoned) _ = try self.close(br, null, "invalid lossless Huffman entropy at scan end");
         if (!br.marker_seen) return error.TruncatedStream;
         if (br.marker_byte == 0xdc) return error.NotImplemented;
         if (isRst(br.marker_byte)) {

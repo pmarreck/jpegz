@@ -170,3 +170,38 @@ test "an RST in a scan without a restart interval is named as such" {
     };
     try std.testing.expectEqual(@as(usize, 1), named);
 }
+
+test "a cut-out RST is one 56 where it belongs, and every interval still decodes" {
+    // The interval before it ends with valid padding, then the next
+    // interval's bytes run to the RST after the missing one. Those bytes are
+    // data, not extraneous: 56 exact where the RST belongs, and they are read
+    // as the next interval, so a tolerant decode gives the clean picture.
+    // (They used to be skipped as FAIL 8, losing the interval, with a 57 for
+    // the in-order RST after them.)
+    const allocator = std.testing.allocator;
+    const files = [_][]const u8{
+        @embedFile("fixtures/baseline_128x128_dri4.jpg"),
+        @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"),
+        @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg"),
+    };
+    for (files, 0..) |fixture, fi| {
+        errdefer std.debug.print("file {d}\n", .{fi});
+        const at = rstAt(fixture, 5);
+        const data = try std.mem.concat(allocator, u8, &.{ fixture[0..at], fixture[at + 2 ..] });
+        defer allocator.free(data);
+        var report = try jpegz.validate(allocator, data);
+        defer report.deinit(allocator);
+        errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+        try std.testing.expectEqual(@as(usize, 1), fails(report.findings.items));
+        for (report.findings.items) |f| if (f.severity == .fail) {
+            try std.testing.expectEqual(jpegz.FindingCode.restart_marker_missing, f.code);
+            try std.testing.expectEqual(@as(?u64, at), f.offset);
+            try std.testing.expect(f.offset_is_exact);
+        };
+        var clean = try jpegz.decode(allocator, fixture);
+        defer clean.deinit(allocator);
+        var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true });
+        defer got.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+    }
+}

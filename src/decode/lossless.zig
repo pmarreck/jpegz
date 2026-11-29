@@ -400,7 +400,19 @@ fn decodeScan(
                         if (options.findings_sink) |sink| try sink.emitExact(.fail, .entropy_padding_not_ones, entropy_start + boundary.padByteOffset(), "mixed Huffman pad bits before restart marker (T.81 F.1.2.3)");
                     }
                     if (!options.lenient) return error.BackendError;
-                    if (err != error.PaddingNotOnes) if (options.findings_sink) |sink| {
+                    // Whole bytes after valid padding: extraneous when the
+                    // expected RST follows them (FAIL 8, skipped as libjpeg
+                    // does); otherwise that RST is missing and they are the
+                    // next interval (56).
+                    const trailing = if (err == error.InvalidEntropyBoundary) br.trailingBytesAfterPadding() else null;
+                    if (trailing) |t| {
+                        if (try restart_resync.trailingBytes(&br, entropy_start, rst.expected_rst, t, options.findings_sink)) {
+                            rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
+                            rst.samples_since = 0;
+                            rst.force_initial = true;
+                            break :restart;
+                        }
+                    } else if (err != error.PaddingNotOnes) if (options.findings_sink) |sink| {
                         try sink.emit(.fail, .huffman_table_corrupt, @intCast(entropy_start + br.byte_pos), "invalid Huffman entropy or padding at restart boundary");
                     };
                 }

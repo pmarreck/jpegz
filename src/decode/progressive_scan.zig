@@ -61,19 +61,21 @@ fn handleRestart(
                 // after valid padding are FAIL 8 at the first.
                 if (eob_run.* != 0) {
                     try sink.emit(.fail, .entropy_decode_invalid, @intCast(base + br.byte_pos), "restart interval end: EOB run continues past its last block");
-                } else if (trailing) |t| {
-                    var buf: [96]u8 = undefined;
-                    const detail = std.fmt.bufPrint(&buf, "{d} whole {s} after valid padding before marker 0x{X:0>2}", .{
-                        t.count, if (t.count == 1) "byte" else "bytes", t.marker,
-                    }) catch buf[0..0];
-                    try sink.emitExact(.fail, .extraneous_bytes_before_marker, @intCast(base + t.first), detail);
+                } else if (trailing != null) {
+                    // Reported below (restart_resync.trailingBytes).
                 } else {
                     try sink.emit(.fail, .huffman_table_corrupt, @intCast(base + br.byte_pos), "invalid progressive Huffman entropy at restart boundary");
                 }
             }
-            // Like libjpeg, skip whole extraneous bytes to the marker.
+            // Whole bytes after valid padding: extraneous when the expected
+            // RST follows them (FAIL 8, skipped as libjpeg does); otherwise
+            // that RST is missing and they are the next interval (56).
             if (eob_run.* == 0) if (trailing) |t| {
-                br.byte_pos = t.marker_at;
+                if (try restart_resync.trailingBytes(br, base, expected_rst.*, t, options.findings_sink)) {
+                    prev_dc.* = .{ 0, 0, 0 };
+                    expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
+                    return;
+                }
             };
         }
     }

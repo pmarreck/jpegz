@@ -137,15 +137,16 @@ test "cleanroom lenient: RST cycle mismatch emits Finding(.warn, .restart_marker
     try std.testing.expect(found);
 }
 
-test "cleanroom lenient: an RST replaced by junk is FAIL 8 then 57 at the next RSTm" {
+test "cleanroom lenient: an RST replaced by junk is 56 where it belongs, and the bytes after it are the next interval" {
     const allocator = std.testing.allocator;
 
     // Same fixture; replace FFD0 (the first RST) with AA BB. The interval
-    // ends with valid padding, so AA BB and the next interval's bytes are
-    // whole bytes before the next marker, RST1: FAIL 8 at 652 (validate,
-    // 2026-11-22). Like libjpeg, lenient decoding skips them to RST1, which
-    // is out of order (57) and one ahead, so the second interval decodes as
-    // empty and RST1 is then the expected marker. Strict decoding fails.
+    // ends with valid padding, then whole bytes run to RST1, not the RST0
+    // expected: RST0 is missing (56, exact at 652), and the bytes are the
+    // next interval's (restart_resync.trailingBytes). libjpeg skips them as
+    // extraneous and then calls the in-order RST1 out of sequence, which
+    // this test used to expect (FAIL 8, then 57; validate, 2026-11-22).
+    // Strict decoding fails.
     const src = fixture_baseline_128x128_dri4;
     var corrupted = try allocator.alloc(u8, src.len);
     defer allocator.free(corrupted);
@@ -153,7 +154,6 @@ test "cleanroom lenient: an RST replaced by junk is FAIL 8 then 57 at the next R
     try std.testing.expectEqualSlices(u8, &.{ 0xff, 0xd0 }, src[652..654]);
     corrupted[652] = 0xAA;
     corrupted[653] = 0xBB;
-    const rst1 = std.mem.indexOfPos(u8, corrupted, 654, &.{ 0xff, 0xd1 }).?;
 
     var sink = jpegz.FindingsSink.init(allocator);
     defer sink.deinit();
@@ -161,21 +161,17 @@ test "cleanroom lenient: an RST replaced by junk is FAIL 8 then 57 at the next R
         var img = image;
         img.deinit(allocator);
     } else |_| {}
-    var extraneous: usize = 0;
-    var unexpected: usize = 0;
+    var missing: usize = 0;
     for (sink.items()) |f| {
         try std.testing.expect(f.code != .huffman_table_corrupt);
-        if (f.code == .extraneous_bytes_before_marker) {
-            extraneous += 1;
+        try std.testing.expect(f.code != .extraneous_bytes_before_marker);
+        try std.testing.expect(f.code != .restart_marker_unexpected);
+        if (f.code == .restart_marker_missing) {
+            missing += 1;
             try std.testing.expect(f.severity == .fail and f.offset_is_exact and f.offset.? == 652);
         }
-        if (f.code == .restart_marker_unexpected) {
-            unexpected += 1;
-            try std.testing.expectEqual(@as(?u64, rst1), f.offset);
-        }
     }
-    try std.testing.expectEqual(@as(usize, 1), extraneous);
-    try std.testing.expectEqual(@as(usize, 1), unexpected);
+    try std.testing.expectEqual(@as(usize, 1), missing);
     try std.testing.expectError(error.BackendError, jpegz.internal.cleanroomDecode(allocator, corrupted));
 }
 

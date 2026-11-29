@@ -36,6 +36,29 @@ pub fn toExpectedRst(br: *bitstream.BitReader, base: usize, expected: ?u8, zero_
     br.abandonToMarker();
 }
 
+/// The boundary check found whole bytes after valid padding (`t`). When the
+/// marker after them is `expected` (null at a scan's end: any marker), they
+/// are extraneous: FAIL 8 at the first, and the reader moves to the marker,
+/// as libjpeg skips them. Otherwise that RST is missing and the bytes are the
+/// next interval's data: 56 where the RST belongs, and the reader rewinds to
+/// them, whole bytes it had already loaded included. True when the RST is
+/// missing: the caller then starts the next interval where the reader is.
+pub fn trailingBytes(br: *bitstream.BitReader, base: usize, expected: ?u8, t: bitstream.BitReader.TrailingBytes, sink: ?*FindingsSink) !bool {
+    var buf: [112]u8 = undefined;
+    if (expected == null or t.marker == expected.?) {
+        if (sink) |s| try s.emitExact(.fail, .extraneous_bytes_before_marker, base + t.first, std.fmt.bufPrint(&buf, "{d} whole {s} after valid padding before marker 0x{X:0>2}", .{ t.count, if (t.count == 1) "byte" else "bytes", t.marker }) catch buf[0..0]);
+        br.byte_pos = t.marker_at;
+        br.seekToMarker();
+        return false;
+    }
+    if (sink) |s| try s.emitExact(.fail, .restart_marker_missing, base + t.first, std.fmt.bufPrint(&buf, "no marker where RST{d} belongs; the bytes that follow are read as the next interval", .{expected.? - 0xD0}) catch buf[0..0]);
+    br.byte_pos = t.first;
+    br.buf = 0;
+    br.bits_valid = 0;
+    br.marker_seen = false;
+    return true;
+}
+
 /// What libjpeg's jpeg_resync_to_restart (jdmarker.c) does with an RSTm
 /// found where RSTn is expected, by the distance from n to m.
 pub const Resync = enum {
