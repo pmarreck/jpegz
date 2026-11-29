@@ -17,6 +17,7 @@
 //! (sequential) frames and arith_progressive.zig decodes SOF10.
 
 const std = @import("std");
+const segment = @import("segment.zig");
 const Allocator = std.mem.Allocator;
 const errors = @import("../core/errors.zig");
 const types = @import("../core/types.zig");
@@ -105,32 +106,47 @@ pub fn reportFault(state: *const arith_coder.ScanState, interval_start: usize, r
     }
 }
 
+/// Where a restart interval or scan ends (`finishSegment`).
+pub const Seg = struct {
+    /// File offset of the ending marker's 0xFF, or the end of the data.
+    at: usize,
+    /// Tolerant decoding only: no RST where one belongs (EOI, another
+    /// marker, or the end of the data), so the scan's data ends at `at`
+    /// and its later intervals are abandoned.
+    ended: bool = false,
+};
+
 /// Check the end of a restart interval or scan (validate rulings 2026-11-22).
 /// Whole bytes the coder never fetched are FAIL 8 (`arithmetic_interval` or
 /// `arithmetic_scan_end`): the D.1.8 flush emits only bytes a decoder
-/// fetches. At an interval: the expected RSTm leaves the coder just past it
-/// for `restart()`; another RSTm is 57 (lenient decodes resynchronize on it);
-/// EOI, or data that ends, is `truncated_stream`; any other marker is 56.
-/// At scan end an RSTm is 57; EOI and other markers end the scan normally.
-/// `base` is the file offset of `qc.data[0]`. Returns the file offset of the
-/// ending marker's 0xFF (the end of data when none follows the scan).
+/// fetches. Not after an `abandoned` interval or scan, whose decode stopped
+/// at a fault (already reported) on purpose. At an interval: the expected
+/// RSTm leaves the coder just past it for `restart()`; another RSTm is 57
+/// (lenient decodes resynchronize on it); EOI, or data that ends, is
+/// `truncated_stream`; any other marker is 56. A lenient decode keeps the
+/// picture after those three: the scan's data ends there (`ended`). At scan
+/// end an RSTm is 57, which a lenient decode records and passes; EOI and
+/// other markers end the scan normally. `base` is the file offset of
+/// `qc.data[0]`.
 pub fn finishSegment(
     qc: *arith_coder.QCoder,
     base: usize,
     comptime where: enum { interval, scan_end },
     expected: *u8,
     options: DecodeOptions,
-) Error!usize {
+    abandoned: bool,
+) Error!Seg {
     const end = segmentEnd(qc);
     const sink = options.findings_sink;
-    if (end.unread_at) |at| {
+    if (end.unread_at) |at| if (!abandoned) {
         if (sink) |s| s.emitExact(.fail, .extraneous_bytes_before_marker, @intCast(base + at), if (where == .interval) "arithmetic_interval" else "arithmetic_scan_end") catch return error.OutOfMemory;
         if (where == .interval and !options.lenient and end.marker_at != null and end.marker == expected.*)
             return error.InvalidMarker;
-    }
+    };
     const marker_at = end.marker_at orelse {
-        if (where == .scan_end) return base + qc.data.len;
+        if (where == .scan_end) return .{ .at = base + qc.data.len };
         if (sink) |s| s.emitExact(.fail, .truncated_stream, @intCast(base + qc.data.len), "data ends where a restart marker and further restart intervals belong") catch return error.OutOfMemory;
+        if (options.lenient) return .{ .at = base + qc.data.len, .ended = true };
         return error.TruncatedStream;
     };
     const m = end.marker;
@@ -138,14 +154,17 @@ pub fn finishSegment(
     if (where == .scan_end) {
         if (is_rst) {
             if (sink) |s| s.emitExact(.fail, .restart_marker_unexpected, @intCast(base + marker_at), "restart marker after the final MCU of the scan") catch return error.OutOfMemory;
-            return error.BackendError;
+            if (!options.lenient) return error.BackendError;
+            // Past it, and any data and RSTs after it, to the marker that
+            // ends the scan.
+            return .{ .at = base + segment.skipExtraneous(qc.data, marker_at + 2) };
         }
-        return base + marker_at;
+        return .{ .at = base + marker_at };
     }
     if (m == expected.*) {
         qc.pos = marker_at + 2;
         expected.* = 0xD0 + ((m - 0xD0 + 1) & 0x07);
-        return base + marker_at;
+        return .{ .at = base + marker_at };
     }
     if (is_rst) {
         if (sink) |s| {
@@ -156,10 +175,11 @@ pub fn finishSegment(
         if (!options.lenient) return error.InvalidMarker;
         qc.pos = marker_at + 2;
         expected.* = 0xD0 + ((m - 0xD0 + 1) & 0x07);
-        return base + marker_at;
+        return .{ .at = base + marker_at };
     }
     if (m == 0xD9) {
         if (sink) |s| s.emitExact(.fail, .truncated_stream, @intCast(base + marker_at), "EOI where a restart marker and further restart intervals belong") catch return error.OutOfMemory;
+        if (options.lenient) return .{ .at = base + marker_at, .ended = true };
         return error.TruncatedStream;
     }
     if (sink) |s| {
@@ -167,6 +187,7 @@ pub fn finishSegment(
         const detail = std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ m, expected.* - 0xD0 }) catch buf[0..0];
         s.emitExact(.fail, .restart_marker_missing, @intCast(base + marker_at), detail) catch return error.OutOfMemory;
     }
+    if (options.lenient) return .{ .at = base + marker_at, .ended = true };
     return error.InvalidMarker;
 }
 
@@ -355,7 +376,9 @@ fn dumpScanCoefsSof9(
         var mcu_x: u32 = 0;
         while (mcu_x < mcu_cols) : (mcu_x += 1) {
             if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                _ = try finishSegment(&state.qcoder, base, .interval, &expected_rst, options);
+                // The diagnostic dump keeps strict semantics: data that ends
+                // where an RST belongs is an error, even when lenient.
+                if ((try finishSegment(&state.qcoder, base, .interval, &expected_rst, options, false)).ended) return error.TruncatedStream;
                 state.resetForRestart();
                 mcus_since_rst = 0;
             }

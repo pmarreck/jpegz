@@ -14,6 +14,7 @@ const Error = @import("arith_decode.zig").Error;
 const DecodeOptions = @import("arith_decode.zig").DecodeOptions;
 const reportFault = @import("arith_decode.zig").reportFault;
 const finishSegment = @import("arith_decode.zig").finishSegment;
+const Seg = @import("arith_decode.zig").Seg;
 const parseDac = @import("arith_sequential.zig").parseDac;
 
 pub fn decodeArithProgressive(allocator: Allocator, data: []const u8, options: DecodeOptions) Error!types.Image {
@@ -190,26 +191,11 @@ fn decodeArithProgressiveScan(
     var interval_start: usize = if (restart_interval > 0) entropy_start else sos_at;
     const reset_dc = (scan.ss == 0 and scan.ah == 0);
     const reset_ac = (scan.ss != 0);
-
-    const handleArithRst = struct {
-        fn run(
-            s: *arith_coder.ScanState,
-            base: usize,
-            opts: DecodeOptions,
-            expected: *u8,
-            re_dc: bool,
-            re_ac: bool,
-        ) Error!usize {
-            const marker_at = try finishSegment(&s.qcoder, base, .interval, expected, opts);
-            // startScan applies the scan-type reset policy used at scan
-            // start; the coder then resumes after the marker, at an
-            // offset into the same buffer.
-            const pos_after = s.qcoder.pos;
-            s.startScan(s.qcoder.data, re_dc, re_ac);
-            s.qcoder.pos = pos_after;
-            return marker_at + 2;
-        }
-    }.run;
+    // Tolerant decoding, as on the sequential path: after a fault the rest
+    // of its interval (or, without restarts, of the scan) is abandoned and
+    // decoding resumes after the next RST; no RST where one belongs ends the
+    // scan's data. Abandoned blocks keep what earlier scans gave them.
+    var abandoned = false;
 
     if (scan.num_components > 1) {
         const mcu_cols: u32 = blocks_w[0] / @as(u32, frame.components[0].h_factor);
@@ -219,11 +205,14 @@ fn decodeArithProgressiveScan(
             var mx: u32 = 0;
             while (mx < mcu_cols) : (mx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    interval_start = try handleArithRst(state, entropy_start, options, &expected_rst, reset_dc, reset_ac);
+                    const seg = try restartArith(state, entropy_start, options, &expected_rst, reset_dc, reset_ac, abandoned);
+                    if (seg.ended) return seg.at;
+                    interval_start = seg.at + 2;
                     units_since_rst = 0;
+                    abandoned = false;
                 }
                 var ci: usize = 0;
-                while (ci < scan.num_components) : (ci += 1) {
+                mcu: while (!abandoned and ci < scan.num_components) : (ci += 1) {
                     const comp_idx = scan.comp_indices[ci];
                     const comp = &frame.components[comp_idx];
                     const bh: u32 = @intCast(comp.h_factor);
@@ -240,7 +229,9 @@ fn decodeArithProgressiveScan(
                             const block = coefs[comp_idx][off .. off + 64];
                             decodeArithProgressiveBlock(state, comp_idx, comp, block, scan) catch |err| {
                                 if (err == error.BackendError) try reportFault(state, interval_start, restart_interval > 0, options);
-                                return err;
+                                if (!options.lenient or err != error.BackendError) return err;
+                                abandoned = true;
+                                break :mcu;
                             };
                         }
                     }
@@ -261,23 +252,52 @@ fn decodeArithProgressiveScan(
             var bx: u32 = 0;
             while (bx < xi) : (bx += 1) {
                 if (restart_interval > 0 and units_since_rst == restart_interval) {
-                    interval_start = try handleArithRst(state, entropy_start, options, &expected_rst, reset_dc, reset_ac);
+                    const seg = try restartArith(state, entropy_start, options, &expected_rst, reset_dc, reset_ac, abandoned);
+                    if (seg.ended) return seg.at;
+                    interval_start = seg.at + 2;
                     units_since_rst = 0;
+                    abandoned = false;
                 }
-                const off: usize = (@as(usize, by) * @as(usize, stride) +
-                    @as(usize, bx)) * 64;
-                const block = coefs[comp_idx][off .. off + 64];
-                decodeArithProgressiveBlock(state, comp_idx, comp, block, scan) catch |err| {
-                    if (err == error.BackendError) try reportFault(state, interval_start, restart_interval > 0, options);
-                    return err;
-                };
+                if (!abandoned) {
+                    const off: usize = (@as(usize, by) * @as(usize, stride) +
+                        @as(usize, bx)) * 64;
+                    const block = coefs[comp_idx][off .. off + 64];
+                    decodeArithProgressiveBlock(state, comp_idx, comp, block, scan) catch |err| {
+                        if (err == error.BackendError) try reportFault(state, interval_start, restart_interval > 0, options);
+                        if (!options.lenient or err != error.BackendError) return err;
+                        abandoned = true;
+                    };
+                }
                 units_since_rst += 1;
             }
         }
     }
 
     // The outer marker walk resumes at the marker that ends the scan.
-    return finishSegment(&state.qcoder, entropy_start, .scan_end, &expected_rst, options);
+    return (try finishSegment(&state.qcoder, entropy_start, .scan_end, &expected_rst, options, abandoned)).at;
+}
+
+/// At a restart boundary: check the interval's end (`finishSegment`), then
+/// re-initialize the coder with the scan's reset policy, resuming after the
+/// marker. With `ended`, the scan's data ends at `at` (tolerant only).
+fn restartArith(
+    s: *arith_coder.ScanState,
+    base: usize,
+    opts: DecodeOptions,
+    expected: *u8,
+    re_dc: bool,
+    re_ac: bool,
+    abandoned: bool,
+) Error!Seg {
+    const seg = try finishSegment(&s.qcoder, base, .interval, expected, opts, abandoned);
+    if (seg.ended) return seg;
+    // startScan applies the scan-type reset policy used at scan start; the
+    // coder then resumes after the marker, at an offset into the same
+    // buffer.
+    const pos_after = s.qcoder.pos;
+    s.startScan(s.qcoder.data, re_dc, re_ac);
+    s.qcoder.pos = pos_after;
+    return seg;
 }
 
 fn decodeArithProgressiveBlock(

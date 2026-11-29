@@ -231,8 +231,14 @@ fn decodeScanSof9(
     var mcus_since_rst: u32 = 0;
     var expected_rst: u8 = 0xD0;
     var interval_start: usize = if (restart_interval > 0) base else sos_at;
+    // Tolerant decoding: after a fault (reported) the rest of its interval,
+    // or without restarts the rest of the scan, is abandoned, and decoding
+    // resumes after the next RST; no RST where one belongs ends the scan's
+    // data. Abandoned blocks keep zero coefficients.
+    var abandoned = false;
+    var ended = false;
     var mcu_y: u32 = 0;
-    while (mcu_y < mcu_rows) : (mcu_y += 1) {
+    mcus: while (mcu_y < mcu_rows) : (mcu_y += 1) {
         var mcu_x: u32 = 0;
         while (mcu_x < mcu_cols) : (mcu_x += 1) {
             // RST handling (T.81 §F.2.4.2). On RST boundary: reset stats
@@ -240,13 +246,19 @@ fn decodeScanSof9(
             // the marker byte (Q-coder already consumed the marker into
             // `marker_byte`, leaving pos *past* it).
             if (restart_interval > 0 and mcus_since_rst == restart_interval) {
-                interval_start = try finishSegment(&state.qcoder, base, .interval, &expected_rst, options) + 2;
+                const seg = try finishSegment(&state.qcoder, base, .interval, &expected_rst, options, abandoned);
+                if (seg.ended) {
+                    ended = true;
+                    break :mcus;
+                }
+                interval_start = seg.at + 2;
                 state.resetForRestart();
                 mcus_since_rst = 0;
+                abandoned = false;
             }
 
             var ci: usize = 0;
-            while (ci < channels) : (ci += 1) {
+            mcu: while (!abandoned and ci < channels) : (ci += 1) {
                 const comp = &frame.components[ci];
                 const blocks_v_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.v_factor);
                 const blocks_h_per_mcu: u32 = if (channels == 1) 1 else @intCast(comp.h_factor);
@@ -260,7 +272,9 @@ fn decodeScanSof9(
                         const out_slot: *[64]i32 = coef_buf[ci][linear..][0..64];
                         decodeBlockSof9(&state, ci, comp, quant_tables, out_slot) catch |err| {
                             if (err == error.BackendError) try reportFault(&state, interval_start, restart_interval > 0, options);
-                            return err;
+                            if (!options.lenient or err != error.BackendError) return err;
+                            abandoned = true;
+                            break :mcu;
                         };
                     }
                 }
@@ -269,7 +283,7 @@ fn decodeScanSof9(
         }
     }
 
-    _ = try finishSegment(&state.qcoder, base, .scan_end, &expected_rst, options);
+    if (!ended) _ = try finishSegment(&state.qcoder, base, .scan_end, &expected_rst, options, abandoned);
 
     // ── Phase 2: IDCT each block into its component plane ─────
     {

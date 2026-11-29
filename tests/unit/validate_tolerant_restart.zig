@@ -97,7 +97,7 @@ fn withHeight(allocator: std.mem.Allocator, data: []const u8, height: u16) ![]u8
     var pos: usize = 2;
     while (pos + 4 <= out.len) {
         const m = out[pos + 1];
-        if (m == 0xc0 or m == 0xc1 or m == 0xc2 or m == 0xc3) {
+        if (m == 0xc0 or m == 0xc1 or m == 0xc2 or m == 0xc3 or m == 0xc9 or m == 0xca) {
             std.mem.writeInt(u16, out[pos + 5 ..][0..2], height, .big);
             return out;
         }
@@ -224,6 +224,9 @@ test "a frame that claims more lines than its data holds keeps its picture" {
         // Progressive: a band abandoned anywhere leaves later refinements
         // not judged, so only the picture's existence is checked.
         .{ .data = @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"), .rows = 64, .exact_rows = false },
+        // Arithmetic (SOF9, SOF10): the same, through finishSegment.
+        .{ .data = @embedFile("fixtures/arith_restart_32x32_gray_1b.jpg"), .rows = 32, .exact_rows = true },
+        .{ .data = @embedFile("fixtures/arith_restart_32x32_rgb420_progressive_1b.jpg"), .rows = 32, .exact_rows = false },
     }, 0..) |c, ci| {
         errdefer std.debug.print("case {d}\n", .{ci});
         const data = try withHeight(allocator, c.data, 512);

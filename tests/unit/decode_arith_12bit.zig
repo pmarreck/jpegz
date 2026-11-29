@@ -212,28 +212,36 @@ test "arithmetic restart and scan ends are typed: 8, 56, 57 and truncated_stream
 		try std.testing.expectEqual(@as(?anyerror, error.InvalidMarker), strict.err);
 		try std.testing.expectEqual(@as(usize, 1), strict.count(.restart_marker_unexpected));
 	}
-	{ // Another marker where an RSTm belongs is 56 at it.
+	{ // Another marker where an RSTm belongs is 56 at it. A lenient decode
+		// keeps the picture (the scan's data ends there); a strict one fails.
 		const data = try allocator.dupe(u8, gray);
 		defer allocator.free(data);
 		data[r0 + 1] = 0xc4;
 		var sink = jpegz.FindingsSink.init(allocator);
 		defer sink.deinit();
 		const end = arithEnd(allocator, &sink, data, true);
-		try std.testing.expectEqual(@as(?anyerror, error.InvalidMarker), end.err);
-		const f = end.first(.restart_marker_missing).?;
+		try std.testing.expectEqual(@as(?anyerror, null), end.err);
+		const f = end.first(.restart_marker_missing) orelse return error.TestExpectedFinding;
 		try std.testing.expect(f.offset_is_exact and f.offset.? == r0);
 		try std.testing.expectEqualStrings("marker 0xc4 where RST0 belongs", f.detail.?);
+		var strict_sink = jpegz.FindingsSink.init(allocator);
+		defer strict_sink.deinit();
+		try std.testing.expectEqual(@as(?anyerror, error.InvalidMarker), arithEnd(allocator, &strict_sink, data, false).err);
 	}
-	{ // EOI where an RSTm belongs, or data that ends there, is truncated_stream.
+	{ // EOI where an RSTm belongs, or data that ends there, is truncated_stream;
+		// again the lenient decode keeps the picture and the strict one fails.
 		const with_eoi = try std.mem.concat(allocator, u8, &.{ gray[0..r0], &.{ 0xff, 0xd9 } });
 		defer allocator.free(with_eoi);
 		for ([_][]const u8{ with_eoi, gray[0..r0] }) |data| {
 			var sink = jpegz.FindingsSink.init(allocator);
 			defer sink.deinit();
 			const end = arithEnd(allocator, &sink, data, true);
-			try std.testing.expectEqual(@as(?anyerror, error.TruncatedStream), end.err);
-			const f = end.first(.truncated_stream).?;
+			try std.testing.expectEqual(@as(?anyerror, null), end.err);
+			const f = end.first(.truncated_stream) orelse return error.TestExpectedFinding;
 			try std.testing.expect(f.offset_is_exact and f.offset.? == r0);
+			var strict_sink = jpegz.FindingsSink.init(allocator);
+			defer strict_sink.deinit();
+			try std.testing.expectEqual(@as(?anyerror, error.TruncatedStream), arithEnd(allocator, &strict_sink, data, false).err);
 		}
 	}
 	{ // Whole bytes the coder never fetches before an RSTm are FAIL 8.
@@ -265,14 +273,17 @@ test "arithmetic restart and scan ends are typed: 8, 56, 57 and truncated_stream
 			try std.testing.expectEqualStrings("arithmetic_scan_end", f.detail.?);
 		}
 	}
-	{ // An RSTm after the final MCU is 57.
+	{ // An RSTm after the final MCU is 57; a lenient decode passes it.
 		const data = try std.mem.concat(allocator, u8, &.{ gray[0..eoi], &.{ 0xff, 0xd7 }, gray[eoi..] });
 		defer allocator.free(data);
 		var sink = jpegz.FindingsSink.init(allocator);
 		defer sink.deinit();
 		const end = arithEnd(allocator, &sink, data, true);
-		try std.testing.expectEqual(@as(?anyerror, error.BackendError), end.err);
-		const f = end.first(.restart_marker_unexpected).?;
+		try std.testing.expectEqual(@as(?anyerror, null), end.err);
+		var strict_sink = jpegz.FindingsSink.init(allocator);
+		defer strict_sink.deinit();
+		try std.testing.expectEqual(@as(?anyerror, error.BackendError), arithEnd(allocator, &strict_sink, data, false).err);
+		const f = end.first(.restart_marker_unexpected) orelse return error.TestExpectedFinding;
 		try std.testing.expect(f.offset_is_exact and f.offset.? == eoi);
 		try std.testing.expectEqualStrings("restart marker after the final MCU of the scan", f.detail.?);
 	}

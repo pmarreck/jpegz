@@ -21,6 +21,7 @@ test {
     _ = @import("decode_tolerant_entropy.zig");
     _ = @import("decode_table_damage.zig");
     _ = @import("decode_tolerant_lossless.zig");
+    _ = @import("decode_arith_tolerant.zig");
     _ = @import("decode_public_findings.zig");
     _ = @import("decode_public_options_misc.zig");
     _ = @import("decode_jpegls_dnl_mapping.zig");
