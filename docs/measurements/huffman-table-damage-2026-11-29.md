@@ -36,11 +36,14 @@ corruption-reader's table-targeted profiles. Two questions:
 | lossless | dht_counts | 200 | 200 | 100.0% [98.1, 100.0] | 0 |
 | all | all | 1,200 | 1,162 | 96.8% [95.7, 97.7] | 38 |
 
-No crashes, timeouts or I/O errors. An accepted case is not necessarily a
-miss: changing a symbol the image's data never codes leaves a file that
-decodes the same and may break no rule. The 38 survivors are in
-`scratch/coverage-dht/corruption_coverage_survivors.ndjson` when the campaign
-is rerun; they have not been classified yet.
+No crashes, timeouts or I/O errors. None of the 38 accepted cases is a
+missed fault (each replayed and decoded by libjpeg-turbo's djpeg):
+- 30 (all sequential) change a table entry the image's data never codes:
+  djpeg's output is identical to the original's.
+- 8 (all progressive) turn a code the data uses into another that still
+  decodes the scan completely: djpeg decodes them without a warning, to
+  different pixels. These are valid files with different content, which no
+  validator can tell from the original.
 
 ## Naming (`tools/coverage/huffman_naming.lua`)
 
