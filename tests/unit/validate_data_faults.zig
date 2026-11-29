@@ -222,8 +222,8 @@ test "SOS table selectors outside T.81 Table B.3 are finding 75 (validate 2026-1
 		// Lossless (validate, 2026-11-29): Table B.3 gives Ta = 0, and no
 		// lossless decode reads it. Every selector byte: Td or Ta past 3 is
 		// one FAIL; otherwise a Ta of 1 to 3 is one WARN, and the file stays
-		// valid. The codec check parses past Ta, so a Ta alone leaves nothing
-		// untyped (mutants t3269, t4012 and t4254 used to leave "InvalidMarker").
+		// valid. The codec check parses past Ta, so nothing arrives untyped
+		// (mutants t3269, t4012 and t4254 used to leave "InvalidMarker").
 		const sel_ll = findMarker(fixture_lossless_4x4_gray8, 0xda).? + 6;
 		for (0..256) |value| {
 			errdefer std.debug.print("lossless Td/Ta 0x{x:0>2}\n", .{value});
@@ -244,9 +244,19 @@ test "SOS table selectors outside T.81 Table B.3 are finding 75 (validate 2026-1
 			};
 			try std.testing.expectEqual(fails, got[0]);
 			try std.testing.expectEqual(warns, got[1]);
-			// Td 1 to 3 names a DC table this file does not define: SOF3 has
-			// no finding 69 yet, only the codec check's residue (PLAN).
-			if (td == 0) for (report.findings.items) |f| try std.testing.expect(f.detail == null or !std.mem.eql(u8, f.detail.?, "InvalidMarker"));
+			// Td 1 to 3 names a DC table this file does not define: one
+			// finding 69, FAIL (never known_defect), exact at the selector
+			// (validate, 2026-11-29). Nothing arrives untyped either way.
+			var missing: usize = 0;
+			for (report.findings.items) |f| {
+				try std.testing.expect(f.detail == null or !std.mem.eql(u8, f.detail.?, "InvalidMarker"));
+				if (f.code != .huffman_tables_missing) continue;
+				try std.testing.expectEqual(jpegz.Severity.fail, f.severity);
+				try std.testing.expect(f.offset_is_exact);
+				try std.testing.expectEqual(@as(?u64, sel_ll), f.offset);
+				missing += 1;
+			}
+			try std.testing.expectEqual(@as(usize, @intFromBool(td >= 1 and td <= 3)), missing);
 			if (td == 0 and ta <= 3) try std.testing.expect(report.isValid());
 		}
 		var buf: [96]u8 = undefined;

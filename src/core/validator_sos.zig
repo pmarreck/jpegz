@@ -92,6 +92,25 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             }
         }
     }
+    // Validate 2026-11-29: a lossless (SOF3) scan whose Td names a table
+    // no DHT defines gets finding 69 at the Td byte, FAIL. No fallback
+    // applies: libjpeg-turbo stops there ("Huffman table 0x01 was not
+    // defined"). The FAIL blocks the codec check, so its untyped residue
+    // does not follow. Ta is finding 75's.
+    if (w.seen_sof and w.report.variant == .lossless_huffman and
+        seg_body_start < seg_end and w.first_missing_table == null)
+    {
+        const scan_ns = w.data[seg_body_start];
+        if (seg_len == 6 + @as(usize, scan_ns) * 2) for (0..scan_ns) |sj| {
+            const at = seg_body_start + 2 + 2 * sj;
+            const td = w.data[at] >> 4;
+            if (td <= 3 and !w.dht_defined[0][td]) {
+                w.first_missing_table = at;
+                try addExactFinding(&w.report, w.allocator, .huffman_tables_missing, at, sf.text.table_missing);
+                break;
+            }
+        };
+    }
     // Validate 2026-11-22: SOS Ns outside 1..4 or above the SOF's Nf gets
     // the code the sequential check below gives it, on every T.81 path.
     const sequential_scan = w.report.variant == .baseline_huffman or w.report.variant == .extended_huffman;
