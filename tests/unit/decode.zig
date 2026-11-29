@@ -26,3 +26,10 @@ test {
     _ = @import("decode_public_options_misc.zig");
     _ = @import("decode_jpegls_dnl_mapping.zig");
 }
+
+test "the jpegz code under test is built in the test optimize mode" {
+    // build.zig must import the test twin of the jpegz module here, not the
+    // library module, which is ReleaseFast by default. (The options module
+    // declares its own copy of the OptimizeMode enum: compare the names.)
+    try std.testing.expectEqualStrings(@tagName(@import("jpegz_test_options").optimize), @tagName(jpegz.internal.optimize_mode));
+}

@@ -9,6 +9,13 @@ const Allocator = std.mem.Allocator;
 const build_options = @import("jpegz_build_options");
 const jpegz = @import("jpegz.zig");
 const DecodeError = jpegz.DecodeError;
+
+/// The optimize mode this copy of jpegz was compiled in. Each test suite
+/// compares it with the mode build.zig says the code under test must have
+/// (`jpegz_test_options`): a suite that imports the ReleaseFast library
+/// module instead of its test twin then fails, rather than silently running
+/// the decoder without safety checks.
+pub const optimize_mode = @import("builtin").mode;
 const DecodeOptions = jpegz.DecodeOptions;
 const Image = jpegz.Image;
 const FindingsSink = jpegz.FindingsSink;

@@ -154,9 +154,10 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "with_jp2_decode", with_jp2_decode);
     const build_options_mod = build_options.createModule();
     // A second module over the SAME root file, differing only in optimize
-    // mode, so `jpegz_inline_tests` (which roots on the module itself, not on
-    // a file under tests/) can run at ReleaseSafe while the shipped library
-    // stays ReleaseFast. Precedent: `jpegz_validation_mod` below is a third
+    // mode, so every test suite (the inline tests, which root on the module
+    // itself, and each tests/ suite, which imports it as `jpegz`) runs the
+    // code under test at ReleaseSafe while the shipped library stays
+    // ReleaseFast. Precedent: `jpegz_validation_mod` below is a third
     // module over this same root.
     //
     // Every configuration call from here on is applied over `jpegz_mods`
@@ -221,9 +222,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    jpegz_validation_mod.addImport("jpegz_build_options", validation_build_options.createModule());
-    jpegz_validation_mod.addImport("jp2z", jp2z_dep.module("jp2z"));
-    jpegz_validation_mod.addImport("libjxlz", libjxlz_mod);
+    // Its twin at the test optimize mode, for the suites that test it, as
+    // `jpegz_test_mod` is `jpegz_mod`'s; configured over both alike.
+    const jpegz_validation_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/jpegz.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .link_libc = true,
+    });
+    const jpegz_validation_mods = [_]*std.Build.Module{ jpegz_validation_mod, jpegz_validation_test_mod };
+    const validation_build_options_mod = validation_build_options.createModule();
+    for (jpegz_validation_mods) |m| {
+        m.addImport("jpegz_build_options", validation_build_options_mod);
+        m.addImport("jp2z", jp2z_dep.module("jp2z"));
+        m.addImport("libjxlz", libjxlz_mod);
+    }
     // Link C deps (system; provided by Nix flake's buildInputs):
     //   - libjpeg-turbo (jpeglib.h, used by src/ffi/libjpeg_wrapper.zig)
     //                   — DEV/TEST ORACLE ONLY, gated on -Dwith-libjpeg-oracle.
@@ -496,13 +509,24 @@ pub fn build(b: *std.Build) void {
     // That gap was not academic. `./test` ran the flake check and was safe,
     // but `zig build test` in the devShell silently ran ReleaseFast — so a dev
     // got weaker guarantees than the CI gate they were trying to predict, and
-    // the three crashes above are what that cost. Local and CI now agree.
+    // the three crashes above are what that cost.
+    //
+    // The tests/ suites closed it only on 2026-11-29: until then they
+    // imported `jpegz_mod` itself, so a local `zig build test` still compiled
+    // the decoder and validator they exercise at ReleaseFast (a probe printed
+    // "test-root=ReleaseSafe jpegz=ReleaseFast"). Every suite now imports a
+    // test twin, and checks `jpegz.internal.optimize_mode` against
+    // `jpegz_test_options`, so a suite wired to the library module fails.
     //
     // Benchmarks and the packaged lib stay ReleaseFast.
     const test_step = b.step("test", "Run unit tests (ReleaseSafe by default; -Dtest-optimize overrides)");
     const test_build_step = b.step("test-build", "Compile all tests without running, for cross-target link verification");
     test_step.dependOn(&check_codes.step);
     test_step.dependOn(&b.addRunArtifact(provenance_tests).step);
+    // The optimize mode the jpegz code under test must be built in.
+    const test_options = b.addOptions();
+    test_options.addOption(std.builtin.OptimizeMode, "optimize", test_optimize);
+    const test_options_mod = test_options.createModule();
 
     // (1) Public smoke suite — imports `jpegz` like any consumer.
     const smoke_mod = b.createModule(.{
@@ -510,7 +534,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    smoke_mod.addImport("jpegz", jpegz_mod);
+    smoke_mod.addImport("jpegz", jpegz_test_mod);
+    smoke_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(smoke_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     const smoke_tests = b.addTest(.{
         .filters = test_filters,
@@ -623,7 +648,7 @@ pub fn build(b: *std.Build) void {
     // runs the same cleanroom walker, and the JPEG family is the largest thing
     // the facade covers. Pure Zig, so the no-external-validator closure gate
     // is unaffected — `tests/cli/no_c_consumer.bash` proves that mechanically.
-    jpegz_validation_mod.addImport("jpegls_bitstream", jpegls_bitstream_mod);
+    for (jpegz_validation_mods) |m| m.addImport("jpegls_bitstream", jpegls_bitstream_mod);
 
     // Cleanroom decoder modules (baseline.zig etc.) are tested
     // implicitly via the dispatch in src/jpegz.zig — when a fixture
@@ -639,7 +664,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    decode_mod.addImport("jpegz", jpegz_mod);
+    decode_mod.addImport("jpegz", jpegz_test_mod);
+    decode_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(decode_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     // ITU-T T.87 Annex E conformance streams and reference images (HP,
     // BSD-3-Clause per CharLS REUSE.toml), staged from the declared charls
@@ -725,7 +751,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    validate_mod.addImport("jpegz", jpegz_mod);
+    validate_mod.addImport("jpegz", jpegz_test_mod);
+    validate_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(validate_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     const validate_tests = b.addTest(.{
         .filters = test_filters,
@@ -744,7 +771,8 @@ pub fn build(b: *std.Build) void {
         .optimize = test_optimize,
     });
     if (with_jxl) linkBrotli(facade_validation_test_mod, brotli_link);
-    facade_validation_test_mod.addImport("jpegz", jpegz_validation_mod);
+    facade_validation_test_mod.addImport("jpegz", jpegz_validation_test_mod);
+    facade_validation_test_mod.addImport("jpegz_test_options", test_options_mod);
     const facade_validation_tests = b.addTest(.{
         .filters = test_filters,
         .name = "facade_validation",
@@ -770,7 +798,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    i18n_test_mod.addImport("jpegz", jpegz_validation_mod);
+    i18n_test_mod.addImport("jpegz", jpegz_validation_test_mod);
+    i18n_test_mod.addImport("jpegz_test_options", test_options_mod);
     const i18n_tests = b.addTest(.{
         .filters = test_filters,
         .name = "i18n",
@@ -809,7 +838,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    decode_jp2_mod.addImport("jpegz", jpegz_mod);
+    decode_jp2_mod.addImport("jpegz", jpegz_test_mod);
+    decode_jp2_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(decode_jp2_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     const decode_jp2_tests = b.addTest(.{
         .filters = test_filters,
@@ -847,7 +877,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    decode_fuzz_mod.addImport("jpegz", jpegz_mod);
+    decode_fuzz_mod.addImport("jpegz", jpegz_test_mod);
+    decode_fuzz_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(decode_fuzz_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     decode_fuzz_mod.addImport("seed", seed_corpus_mod);
     decode_fuzz_mod.addImport("jpegls_conformance", jpegls_conformance_mod);
@@ -864,7 +895,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
     });
-    validate_fuzz_mod.addImport("jpegz", jpegz_mod);
+    validate_fuzz_mod.addImport("jpegz", jpegz_test_mod);
+    validate_fuzz_mod.addImport("jpegz_test_options", test_options_mod);
     linkJpegSystemDeps(validate_fuzz_mod, with_libjpeg_oracle, with_jp2_decode, opt_libjpeg_lib, opt_openjpeg_lib);
     validate_fuzz_mod.addImport("seed", seed_corpus_mod);
     validate_fuzz_mod.addImport("jpegls_conformance", jpegls_conformance_mod);
