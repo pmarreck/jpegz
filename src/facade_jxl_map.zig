@@ -68,6 +68,18 @@ test "JxlDetail mirrors libjxlz's detail enum exactly" {
 	};
 }
 
+/// The text a finding carries for libjxlz's detail, or null for none. The
+/// switch is exhaustive, so a new detail does not compile until described.
+pub fn detailText(detail: JxlDetail) ?[]const u8 {
+	return switch (detail) {
+		.none => null,
+		.par2 => "trailing bytes begin with a PAR2 packet (PAR2\\0PKT)",
+		.zero_fill => "trailing bytes are all zero",
+		.codestream_box_overrun => "the final codestream box declares more bytes than the input holds, yet its codestream decodes completely",
+		.jxlp_out_of_order => "jxlp fragments are out of index order in a version-1 container; they are reassembled in index order",
+	};
+}
+
 /// The origin libjxlz's rule gives a code and detail (its validationOrigin),
 /// or null for a code this mapping does not know. A detail outside a code's
 /// pairing keeps the code's own origin, as there.

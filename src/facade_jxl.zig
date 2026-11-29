@@ -15,6 +15,7 @@ const JxlOrigin = @import("facade_jxl_map.zig").JxlOrigin;
 const JxlDetail = @import("facade_jxl_map.zig").JxlDetail;
 const mapJxlFindingWithOrigin = @import("facade_jxl_map.zig").mapJxlFindingWithOrigin;
 const mapJxlFinding = @import("facade_jxl_map.zig").mapJxlFinding;
+const detailText = @import("facade_jxl_map.zig").detailText;
 const jxlFailsRegardlessOfRecovery = @import("facade_jxl_map.zig").jxlFailsRegardlessOfRecovery;
 const JxlOptions = @import("facade_validation.zig").JxlOptions;
 const JxlLeafFindingCode = @import("facade_validation.zig").JxlLeafFindingCode;
@@ -86,6 +87,15 @@ fn translateJxlFinding(raw: JxlReportedFinding, input_size: usize, host_base: u6
 	};
 }
 
+/// `finding` with the text of libjxlz's detail, owned by `allocator` as
+/// StrictValidationResult.deinit expects; an unknown detail adds none.
+fn withDetail(allocator: std.mem.Allocator, finding: StrictFinding, raw_detail: i32) error{OutOfMemory}!StrictFinding {
+	var out = finding;
+	const detail = std.enums.fromInt(JxlDetail, raw_detail) orelse return out;
+	if (detailText(detail)) |text| out.detail = try allocator.dupe(u8, text);
+	return out;
+}
+
 fn validateJxlWithFindings(
     allocator: std.mem.Allocator,
     data: []const u8,
@@ -112,7 +122,7 @@ fn validateJxlWithFindings(
             const raw_detail: i32 = @intCast(@intFromEnum(finding.detail));
             const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin, raw_detail);
 			self.verdict_state.observe(mapped);
-            self.findings.append(self.allocator, translateJxlFinding(.{
+            const translated = withDetail(self.allocator, translateJxlFinding(.{
 				.raw_verdict = raw_verdict,
 				.raw_code = raw_code,
 				.raw_severity = raw_severity,
@@ -121,7 +131,13 @@ fn validateJxlWithFindings(
                 .offset = finding.byte_offset,
                 .host_offset = finding.host_byte_offset,
                 .exact = finding.offset_is_exact != 0,
-            }, self.input_size, self.host_base)) catch {
+            }, self.input_size, self.host_base), raw_detail) catch {
+                self.out_of_memory = true;
+                if (self.prior_callback) |callback| callback(self.prior_opaque, finding);
+                return;
+            };
+            self.findings.append(self.allocator, translated) catch {
+                if (translated.detail) |d| self.allocator.free(d);
                 self.out_of_memory = true;
             };
             if (self.prior_callback) |callback| callback(self.prior_opaque, finding);
@@ -160,20 +176,26 @@ fn validateJxlWithFindings(
     result.decode_complete = leaf.decode_complete != 0;
     result.reported_finding_count = leaf.finding_count;
     result.reported_warning_count = leaf.warning_count;
+    result.reported_observation_count = leaf.observation_count;
 
     // Options rejected before callback setup can report only a scalar finding.
     // Preserve that diagnostic even when no callback ran.
     if (result.findings.items.len == 0 and raw_code != 0) {
         const raw_severity: i32 = @intCast(@intFromEnum(leaf.severity));
-        try result.findings.append(allocator, translateJxlFinding(.{
+        const finding = try withDetail(allocator, translateJxlFinding(.{
 			.raw_verdict = raw_verdict,
 			.raw_code = raw_code,
 			.raw_severity = raw_severity,
 			.raw_origin = raw_origin,
+			.raw_detail = raw_detail,
             .offset = leaf.byte_offset,
             .host_offset = leaf.host_byte_offset,
             .exact = leaf.offset_is_exact != 0,
-        }, data.len, original_options.host_byte_offset));
+        }, data.len, original_options.host_byte_offset), raw_detail);
+        result.findings.append(allocator, finding) catch |err| {
+            if (finding.detail) |d| allocator.free(d);
+            return err;
+        };
     }
     return result;
 }
@@ -218,15 +240,20 @@ pub fn validateJxl(
     };
     errdefer result.deinit(allocator);
     if (raw_code != 0) {
-        try result.findings.append(allocator, translateJxlFinding(.{
+        const finding = try withDetail(allocator, translateJxlFinding(.{
 			.raw_verdict = raw_verdict,
 			.raw_code = raw_code,
 			.raw_severity = 0,
 			.raw_origin = raw_origin,
+			.raw_detail = raw_detail,
             .offset = leaf.byte_offset,
             .host_offset = leaf.host_byte_offset,
             .exact = leaf.offset_is_exact != 0,
-        }, data.len, options.host_byte_offset));
+        }, data.len, options.host_byte_offset), raw_detail);
+        result.findings.append(allocator, finding) catch |err| {
+            if (finding.detail) |d| allocator.free(d);
+            return err;
+        };
     }
     return result;
 }
@@ -487,4 +514,25 @@ test "JXL origins the rule cannot produce fail closed" {
 	const modular = mapJxlFindingWithOrigin(1, 18, @intFromEnum(JxlOrigin.fail), @intFromEnum(JxlDetail.none));
 	try std.testing.expectEqual(FindingCode.jxl_invalid_modular_transform, modular.code.?);
 	try std.testing.expectEqual(StrictVerdict.corrupt, modular.verdict);
+}
+
+test "a scalar truncation with the box-overrun detail stays WARN and carries its text" {
+	// The scalar-only paths pass libjxlz's detail too: without it, code 2 at
+	// WARN would be judged against detail none and turn indeterminate.
+	const allocator = std.testing.allocator;
+	const raw = JxlReportedFinding{
+		.raw_verdict = 0, .raw_code = 2, .raw_severity = 1, .raw_origin = @intFromEnum(JxlOrigin.warn),
+		.raw_detail = @intFromEnum(JxlDetail.codestream_box_overrun), .offset = 4, .host_offset = 4, .exact = false,
+	};
+	const f = try withDetail(allocator, translateJxlFinding(raw, 20, 0), raw.raw_detail);
+	defer if (f.detail) |d| allocator.free(d);
+	try std.testing.expectEqual(Severity.warn, f.severity);
+	try std.testing.expectEqual(FindingCode.jxl_truncated, f.code.?);
+	try std.testing.expectEqualStrings("the final codestream box declares more bytes than the input holds, yet its codestream decodes completely", f.detail orelse return error.TestExpectedDetail);
+	var without = raw;
+	without.raw_detail = @intFromEnum(JxlDetail.none);
+	try std.testing.expectEqual(StrictVerdict.indeterminate, mapJxlFindingWithOrigin(0, 2, without.raw_origin.?, without.raw_detail).verdict);
+	// An unknown detail adds no text.
+	const unknown = try withDetail(allocator, translateJxlFinding(raw, 20, 0), 99);
+	try std.testing.expect(unknown.detail == null);
 }

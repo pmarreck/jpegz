@@ -493,3 +493,30 @@ test "a crafted palette over meta channels is corrupt, not an abort (libjxlz 0c4
     defer any.deinit(allocator);
     try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, any.verdict);
 }
+
+test "libjxlz's finding detail reaches the JXL finding's text, and INFO findings are counted" {
+    // A known-good codestream followed by zero fill (WARN) or a PAR2 packet
+    // (INFO, an observation). The facade carries libjxlz's detail as text.
+    const allocator = std.testing.allocator;
+    const good = @embedFile("fixtures/jxl_delta_palette_valid.jxl");
+    const Case = struct { tail: []const u8, severity: jpegz.Severity, text: []const u8, observations: u64 };
+    for ([_]Case{
+        .{ .tail = &([_]u8{0} ** 16), .severity = .warn, .text = "trailing bytes are all zero", .observations = 0 },
+        .{ .tail = "PAR2\x00PKT" ++ ([_]u8{1} ** 24), .severity = .info, .text = "trailing bytes begin with a PAR2 packet (PAR2\\0PKT)", .observations = 1 },
+    }) |case| {
+        const bytes = try std.mem.concat(allocator, u8, &.{ good, case.tail });
+        defer allocator.free(bytes);
+        var result = try jpegz.jpegxl.validate(allocator, bytes, jpegz.jpegxl.default_options);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(jpegz.StrictVerdict.valid, result.verdict);
+        try std.testing.expectEqual(@as(?u64, case.observations), result.reported_observation_count);
+        var found = false;
+        for (result.findings.items) |f| if (f.code == .jxl_trailing_data) {
+            try std.testing.expectEqual(case.severity, f.severity);
+            try std.testing.expectEqualStrings(case.text, f.detail orelse return error.TestExpectedDetail);
+            try std.testing.expectEqual(@as(?u64, good.len), f.offset);
+            found = true;
+        };
+        try std.testing.expect(found);
+    }
+}

@@ -158,6 +158,9 @@ pub const StrictValidationResult = struct {
     decode_complete: ?bool = null,
     reported_finding_count: ?u64 = null,
     reported_warning_count: ?u64 = null,
+    /// INFO-origin findings the leaf reported (libjxlz's observation_count),
+    /// null when the leaf does not count them.
+    reported_observation_count: ?u64 = null,
     findings: std.ArrayList(StrictFinding) = .empty,
 
     pub fn isValid(self: StrictValidationResult) bool {
