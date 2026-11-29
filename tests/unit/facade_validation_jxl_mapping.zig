@@ -482,13 +482,21 @@ test "validateAny calls an unrecognized container indeterminate, never valid" {
 test "a crafted palette over meta channels is corrupt, not an abort (libjxlz 0c467d06)" {
     // Before libjxlz 0c467d06 this 59-byte stream underflowed the modular
     // meta channel count and aborted the process (panic: integer overflow),
-    // in jpegz and in validate through it. Only the verdict class is pinned:
-    // the finding comes from the zero filler after the header.
+    // in jpegz and in validate through it. Its palette header is legal
+    // (three meta channels, a palette over all three); the abort was
+    // libjxlz's arithmetic bug. The stream is corrupt because of the zero
+    // bytes after the header: an invalid ANS state at byte 7 (libjxlz,
+    // 2026-11-29), not a modular transform violation.
     const allocator = std.testing.allocator;
     const bytes = @embedFile("fixtures/jxl_palette_meta_underflow_corrupt.jxl");
     var result = try jpegz.jpegxl.validate(allocator, bytes, jpegz.jpegxl.default_options);
     defer result.deinit(allocator);
     try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, result.verdict);
+    var ans: ?jpegz.StrictFinding = null;
+    for (result.findings.items) |f| if (f.code == .jxl_invalid_ans_state) {
+        ans = f;
+    };
+    try std.testing.expectEqual(@as(?u64, 7), (ans orelse return error.TestExpectedAnsStateFinding).offset);
     var any = try jpegz.validateAny(allocator, bytes);
     defer any.deinit(allocator);
     try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, any.verdict);
