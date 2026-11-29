@@ -51,8 +51,8 @@ const unit_roots = [_]struct { name: []const u8, root: []const u8 }{
     .{ .name = "decode_arith_coder", .root = "src/decode/arith_coder.zig" },
 };
 
-/// `jpegls_bitstream` is the module build.zig wires into the jpegz modules;
-/// its own tests run here.
+/// `jpegls_bitstream` is the test-mode module build.zig wires into the test
+/// twins; its own tests run here.
 pub fn add(c: Ctx, gen: Generated, jpegls_bitstream: *std.Build.Module) Tests {
     const b = c.b;
     const test_step = b.step("test", "Run unit tests (ReleaseSafe by default; -Dtest-optimize overrides)");

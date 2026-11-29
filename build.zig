@@ -216,13 +216,26 @@ pub fn build(b: *std.Build) void {
     // need it too: `validateAny`'s T.81/T.87 leg runs the same cleanroom
     // walker. Pure Zig, so the no-external-validator closure gate is
     // unaffected (tests/cli/no_c_consumer.bash proves that mechanically).
+    //
+    // One module per optimize mode, like the jpegz modules themselves: the
+    // library modules take it at `optimize`, the test twins (and its own
+    // tests) at `test_optimize`. A single module at test_optimize used to
+    // serve both, so a build without -Doptimize compiled this one module of
+    // the ReleaseFast library at ReleaseSafe.
     const jpegls_bitstream_mod = b.createModule(.{
+        .root_source_file = b.path("src/decode/jpegls_bitstream.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const jpegls_bitstream_test_mod = b.createModule(.{
         .root_source_file = b.path("src/decode/jpegls_bitstream.zig"),
         .target = target,
         .optimize = test_optimize,
     });
-    for (jpegz_mods) |m| m.addImport("jpegls_bitstream", jpegls_bitstream_mod);
-    for (jpegz_validation_mods) |m| m.addImport("jpegls_bitstream", jpegls_bitstream_mod);
+    jpegz_mod.addImport("jpegls_bitstream", jpegls_bitstream_mod);
+    jpegz_validation_mod.addImport("jpegls_bitstream", jpegls_bitstream_mod);
+    jpegz_test_mod.addImport("jpegls_bitstream", jpegls_bitstream_test_mod);
+    jpegz_validation_test_mod.addImport("jpegls_bitstream", jpegls_bitstream_test_mod);
 
     // The static library is rooted at src/lib_root.zig, NOT src/jpegz.zig.
     // lib_root's only job is to reference `jpegz.c_abi_force_link`, which
@@ -287,7 +300,7 @@ pub fn build(b: *std.Build) void {
         .jpegz_validation = jpegz_validation_mod,
         .jpegz_validation_test = jpegz_validation_test_mod,
     };
-    const t = tests.add(c, gen, jpegls_bitstream_mod);
+    const t = tests.add(c, gen, jpegls_bitstream_test_mod);
     fuzz.add(c, t);
     c_abi.add(c, t, .{ .full = lib, .validation = validation_lib, .errno_h = gen.errno_h });
     checks.add(c, t);
