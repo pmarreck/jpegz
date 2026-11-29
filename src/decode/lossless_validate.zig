@@ -91,7 +91,7 @@ pub fn validateSyntax(allocator: Allocator, data: []const u8, offset: *usize, si
             },
             0xda => {
                 if (frame == null or scanned) return error.InvalidMarker;
-                const scan = try parseSos(data, pos, &frame.?);
+                const scan = try parseSos(data, pos, &frame.?, false);
                 if (scan.num_components != frame.?.num_components) return error.NotImplemented;
                 if (scan.predictor < 1 or scan.predictor > 7) return error.InvalidMarker;
                 if (scan.point_transform >= frame.?.precision) return error.NotImplemented;

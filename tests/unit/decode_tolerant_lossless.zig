@@ -122,3 +122,31 @@ test "a tolerant lossless decode moves past bytes after the scan's last sample" 
     };
     try std.testing.expectEqual(@as(usize, 1), fails);
 }
+
+test "a tolerant lossless decode parses past a nonzero AC selector (Ta)" {
+    // T.81 Table B.3 gives Ta = 0 for lossless, and no lossless scan reads
+    // it; libjpeg-turbo decodes past any value (mutants t3269, t4012 and
+    // t4254 set 11, 10 and 1). Strict decoding rejects it; tolerant decoding
+    // gives the same pixels as the original.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/lossless_4x4_gradient_pred1.jpg");
+    const sos = std.mem.indexOf(u8, fixture, &.{ 0xff, 0xda }).?;
+    const selector = sos + 6; // FF DA, length, Ns, Cs, then Td/Ta
+    try std.testing.expectEqual(@as(u8, 0x00), fixture[selector] & 0x0f);
+    var clean = try jpegz.decode(allocator, fixture);
+    defer clean.deinit(allocator);
+    for ([_]u8{ 0x01, 0x0a, 0x0b, 0x0f }) |ta| {
+        const data = try allocator.dupe(u8, fixture);
+        defer allocator.free(data);
+        data[selector] = (fixture[selector] & 0xf0) | ta;
+        try strictFails(allocator, data);
+        var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true });
+        defer got.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+    }
+    // A Td past 3 names no table: still rejected.
+    const data = try allocator.dupe(u8, fixture);
+    defer allocator.free(data);
+    data[selector] = 0x40;
+    try std.testing.expectError(error.InvalidMarker, jpegz.decodeWithOptions(allocator, data, .{ .lenient = true }));
+}

@@ -117,7 +117,12 @@ pub fn parseDht(
     }
 }
 
-pub fn parseSos(data: []const u8, pos: usize, frame: *FrameInfo) Error!ScanInfo {
+/// `lenient` (tolerant decoding) leaves Ta unchecked: T.81 Table B.3 gives
+/// 0 for lossless, but no lossless scan reads it, so a tolerant decode parses
+/// past any value, as libjpeg-turbo does. Strict decoding rejects it.
+/// (Whether validation judges it is validate's call: lossless Ta was "not
+/// judged" as of 2026-11-22.)
+pub fn parseSos(data: []const u8, pos: usize, frame: *FrameInfo, lenient: bool) Error!ScanInfo {
     const seg_len = parseSegmentLength(data, pos);
     if (seg_len < 6 or pos + seg_len > data.len) return error.TruncatedStream;
     var info: ScanInfo = undefined;
@@ -130,7 +135,7 @@ pub fn parseSos(data: []const u8, pos: usize, frame: *FrameInfo) Error!ScanInfo 
         const off = pos + 3 + i * 2;
         const cs = data[off];
         const td_ta = data[off + 1];
-        if (td_ta >> 4 > 3 or td_ta & 0x0f != 0) return error.InvalidMarker;
+        if (td_ta >> 4 > 3 or (!lenient and td_ta & 0x0f != 0)) return error.InvalidMarker;
         var found: bool = false;
         var j: usize = 0;
         while (j < frame.num_components) : (j += 1) {

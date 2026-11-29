@@ -170,7 +170,7 @@ pub fn decodeWithOptions(allocator: Allocator, data: []const u8, options: Decode
             },
             0xDA => { // SOS
                 if (!seen_sof) return error.InvalidMarker;
-                const scan = try parseSos(data, pos, &frame.?);
+                const scan = try parseSos(data, pos, &frame.?, options.lenient);
                 // Scan must cover all frame components in a single pass
                 // (no progressive concept of "scan refines a subset"
                 // exists in lossless; T.81 §H.1.2.1).
