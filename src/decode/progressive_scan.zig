@@ -102,21 +102,22 @@ fn handleRestart(
             if (!reported) if (options.findings_sink) |sink| {
                 var buf: [96]u8 = undefined;
                 const detail = std.fmt.bufPrint(&buf, "expected RST{d} (0x{x:0>2}) but got RST{d} (0x{x:0>2})", .{ expected_rst.* - 0xD0, expected_rst.*, br.marker_byte - 0xD0, br.marker_byte }) catch buf[0..0];
-                sink.emit(.warn, .restart_marker_unexpected, @intCast(base + br.byte_pos), detail) catch return error.OutOfMemory;
+                // Exact: the reader is at the marker.
+                sink.emitExact(.warn, .restart_marker_unexpected, base + br.byte_pos, detail) catch return error.OutOfMemory;
             };
             reported = true;
             // libjpeg's jpeg_resync_to_restart, as on the sequential path.
-            switch ((br.marker_byte -% expected_rst.*) & 0x07) {
+            switch (restart_resync.decide(br, expected_rst.*)) {
                 // One or two ahead: leave the marker; the expected interval
                 // decodes as empty and later intervals keep their positions.
-                1, 2 => {
+                .ahead => {
                     prev_dc.* = .{ 0, 0, 0 };
                     eob_run.* = 0;
                     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
                     return;
                 },
                 // One or two behind: stale. Skip to the next marker.
-                6, 7 => {
+                .behind => {
                     br.skipPastMarker();
                     var i = br.byte_pos;
                     while (i + 1 < br.data.len and !(br.data[i] == 0xFF and br.data[i + 1] != 0x00 and br.data[i + 1] != 0xFF)) i += 1;
@@ -124,11 +125,9 @@ fn handleRestart(
                     br.seekToMarker();
                     continue;
                 },
-                // Too far either way: take it as the expected marker.
-                else => {
-                    expected_rst.* = br.marker_byte;
-                    break;
-                },
+                // The expected marker's place, or too far either way: discard
+                // it and keep the count (restart_resync.zig).
+                .take => break,
             }
         }
         return error.InvalidMarker;
@@ -195,24 +194,12 @@ fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, prev
     // 2026-11-28; section_watch.zig, table_repair.zig).
     if (!recovery.watch.stopped) {
         const failed = recovery.abandoned or recovery.truncated or eob_run.* != 0 or !table_repair.boundaryClean(br);
-        const sink = recovery.options.findings_sink;
-        switch (recovery.watch.endInterval(failed, interval_start.*, base + br.byte_pos)) {
-            .none => {},
-            .suspect => if (layout) |l| {
-                var fb: [16]u64 = undefined;
-                var gb: [3]u64 = undefined;
-                if (table_repair.search(data, base, l.*, recovery.watch.samples(true, &fb), recovery.watch.samples(false, &gb), recovery.watch.recentFailures())) |r| {
-                    try recovery.watch.reportRepair(sink, r, data, base);
-                    stopScan(br, recovery);
-                }
-            },
-            .persistent => {
-                try recovery.watch.reportPersistent(sink, data, base);
-                stopScan(br, recovery);
-            },
-        }
+        if (try recovery.watch.atBoundary(data, base, layout, failed, interval_start.*, base + br.byte_pos, recovery.options.findings_sink)) stopScan(br, recovery);
     }
     if (recovery.watch.stopped or (recovery.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7))) {
+        // The scan's data has ended: its later intervals are not data, so
+        // they are not judged either.
+        recovery.watch.stopped = true;
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;
     }

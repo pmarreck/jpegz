@@ -236,6 +236,13 @@ test "damage to a lossless table: the repair search names the byte and the true 
         try std.testing.expect(std.mem.indexOf(u8, d, try std.fmt.bufPrint(&buf, ": reading byte {d} (symbol {d}) as 0x{X:0>2} instead of 0x{X:0>2};", .{ e.at, e.index, c[0], c[1] })) != null);
         try std.testing.expectEqual(@as(?u64, e.at), f.offset);
         try expectNoMarkerFindings(sink.items());
+        // SOF3 validation walks past faults too, and reaches the same finding.
+        var report = try jpegz.validate(allocator, data);
+        defer report.deinit(allocator);
+        const v = (try stopFinding(report.findings.items)) orelse return error.TestExpectedStopFinding;
+        try std.testing.expectEqual(@as(?u64, e.at), v.offset);
+        try std.testing.expectEqualStrings(d, v.detail.?);
+        try expectNoMarkerFindings(report.findings.items);
     }
 }
 

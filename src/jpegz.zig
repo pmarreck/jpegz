@@ -535,6 +535,7 @@ test {
 	_ = @import("decode/section_watch.zig");
 	_ = @import("decode/table_repair.zig");
 	_ = @import("decode/restart_resync.zig");
+	_ = @import("decode/lossless_walk.zig");
 }
 
 /// Classify one finding from the legacy `validate` report the way

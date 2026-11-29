@@ -16,14 +16,16 @@ const bitstream = @import("bitstream.zig");
 const FindingsSink = @import("findings.zig").FindingsSink;
 
 /// After the boundary check of a tolerant decode (which reported its own
-/// fault, if any): move `br` to the next marker when that is `expected`.
+/// fault, if any): move `br` to the next marker when that is `expected`, or,
+/// with `expected` null (a scan's end, which any marker closes), to the next
+/// marker whatever it is.
 /// `zero_padding` says the check found all-zero pad bits, a known encoder
 /// defect it reported as such; whole bytes after them are then the
 /// boundary's fault, FAIL 8 at the first, as at a scan's end (validate,
 /// 2026-11-28). `base` is the file offset of `br.data[0]`.
-pub fn toExpectedRst(br: *bitstream.BitReader, base: usize, expected: u8, zero_padding: bool, sink: ?*FindingsSink) !void {
+pub fn toExpectedRst(br: *bitstream.BitReader, base: usize, expected: ?u8, zero_padding: bool, sink: ?*FindingsSink) !void {
     const m = br.peekMarker() orelse return;
-    if (m.byte != expected) return;
+    if (expected) |e| if (m.byte != e) return;
     // All-zero padding leaves at most 7 bits in the reader, so the first
     // byte after it is at byte_pos.
     if (zero_padding and m.at > br.byte_pos) if (sink) |s| {
@@ -32,6 +34,67 @@ pub fn toExpectedRst(br: *bitstream.BitReader, base: usize, expected: u8, zero_p
         try s.emitExact(.fail, .extraneous_bytes_before_marker, base + br.byte_pos, std.fmt.bufPrint(&buf, "{d} whole {s} after zero padding before marker 0x{X:0>2}", .{ n, if (n == 1) "byte" else "bytes", m.byte }) catch buf[0..0]);
     };
     br.abandonToMarker();
+}
+
+/// What libjpeg's jpeg_resync_to_restart (jdmarker.c) does with an RSTm
+/// found where RSTn is expected, by the distance from n to m.
+pub const Resync = enum {
+    /// One or two ahead: the expected interval is missing. Leave the marker
+    /// for the next boundary, so this interval decodes as empty and later
+    /// ones keep their positions.
+    ahead,
+    /// One or two behind: a stale marker. Skip to the next and decide again.
+    behind,
+    /// The one expected, or too far either way: discard it and go on. The
+    /// count stays the decoder's own (n + 1 next), so one damaged marker
+    /// byte does not make every later RST look out of sequence.
+    take,
+};
+
+pub fn resync(expected: u8, found: u8) Resync {
+    return switch ((found -% expected) & 7) {
+        1, 2 => .ahead,
+        6, 7 => .behind,
+        else => .take,
+    };
+}
+
+/// The decision for the wrong RST at `br` (whose marker is seen), with
+/// evidence libjpeg does not use: the marker after it. libjpeg cannot tell a
+/// damaged marker number from lost intervals, so an RST2 damaged to RST3
+/// makes it treat the next interval as missing, then skip the file's own
+/// RST3 as stale, with a good interval behind it. When the next marker
+/// continues the count from the RST expected, the one found was damaged in
+/// place and no interval was lost: take it. Otherwise libjpeg's rule.
+pub fn decide(br: *const bitstream.BitReader, expected: u8) Resync {
+    var probe = br.*;
+    probe.skipPastMarker();
+    if (probe.peekMarker()) |m| if (m.byte == 0xD0 + ((expected - 0xD0 + 1) & 7)) return .take;
+    return resync(expected, br.marker_byte);
+}
+
+test "a damaged RST number is taken when the next marker continues the count" {
+    // RST0, data, "RST3" where RST1 belongs, data, RST2.
+    const damaged = [_]u8{ 0xFF, 0xD3, 0x11, 0x22, 0xFF, 0xD2, 0x00 };
+    var br = bitstream.BitReader.init(&damaged);
+    br.seekToMarker();
+    try std.testing.expectEqual(Resync.take, decide(&br, 0xD1));
+    // RST3 after RST0 with RST4 next: RST1 and RST2 were lost, so libjpeg's
+    // rule (two ahead) holds.
+    const lost = [_]u8{ 0xFF, 0xD3, 0x11, 0x22, 0xFF, 0xD4, 0x00 };
+    var br2 = bitstream.BitReader.init(&lost);
+    br2.seekToMarker();
+    try std.testing.expectEqual(Resync.ahead, decide(&br2, 0xD1));
+}
+
+test "libjpeg's resync by distance" {
+    try std.testing.expectEqual(Resync.take, resync(0xD2, 0xD2));
+    try std.testing.expectEqual(Resync.ahead, resync(0xD2, 0xD3));
+    try std.testing.expectEqual(Resync.ahead, resync(0xD7, 0xD1)); // wraps
+    try std.testing.expectEqual(Resync.behind, resync(0xD2, 0xD1));
+    try std.testing.expectEqual(Resync.behind, resync(0xD0, 0xD6));
+    try std.testing.expectEqual(Resync.take, resync(0xD2, 0xD6)); // too far
+    try std.testing.expectEqual(Resync.take, resync(0xD2, 0xD5));
 }
 
 test "leftover data moves to the expected RST; any other marker leaves the reader" {
@@ -46,6 +109,11 @@ test "leftover data moves to the expected RST; any other marker leaves the reade
     other.byte_pos = 1;
     try toExpectedRst(&other, 0, 0xD0, false, null);
     try std.testing.expectEqual(@as(usize, 1), other.byte_pos);
+    // At a scan's end any marker closes the data.
+    var end = bitstream.BitReader.init(&data);
+    end.byte_pos = 1;
+    try toExpectedRst(&end, 0, null, false, null);
+    try std.testing.expectEqual(@as(usize, 3), end.byte_pos);
 }
 
 test "whole bytes after zero padding are FAIL 8 at the first" {

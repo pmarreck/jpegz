@@ -1,0 +1,172 @@
+//! Restart markers and faults inside a scan, judged by validation (owner,
+//! 2026-11-28: "If it is possible to record an error and try to parse past
+//! it, I think we should"). The SOF3 validator now walks past faults as the
+//! decoders do (lossless_walk.zig), and every walker resynchronizes a wrong
+//! RST without shifting its count (restart_resync.zig).
+
+const std = @import("std");
+const jpegz = @import("jpegz");
+const h = @import("tolerant_helpers.zig");
+
+/// The offset of the `nth` (1-based) RST marker in `data`.
+fn rstAt(data: []const u8, nth: usize) usize {
+    var seen: usize = 0;
+    for (0..data.len - 1) |i| if (data[i] == 0xff and data[i + 1] >= 0xd0 and data[i + 1] <= 0xd7) {
+        seen += 1;
+        if (seen == nth) return i;
+    };
+    unreachable;
+}
+
+fn fails(items: []const jpegz.Finding) usize {
+    var n: usize = 0;
+    for (items) |f| n += @intFromBool(f.severity == .fail);
+    return n;
+}
+
+test "one damaged RST number costs only its finding, in every format" {
+    // The third RST's number is changed by each distance libjpeg's resync
+    // distinguishes: one or two ahead, too far, one or two behind. The
+    // marker after it continues the count from the RST expected, so it was
+    // damaged in place: validation reports it once (57, exact), no interval
+    // is lost, and a tolerant decode gives the clean file's picture.
+    const allocator = std.testing.allocator;
+    const files = [_][]const u8{
+        @embedFile("fixtures/baseline_128x128_dri4.jpg"),
+        @embedFile("fixtures/huffman_restart_64x64_rgb420_progressive_1b.jpg"),
+        @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg"),
+    };
+    for (files, 0..) |fixture, fi| {
+        var clean = try jpegz.decode(allocator, fixture);
+        defer clean.deinit(allocator);
+        for ([_]u8{ 1, 2, 4, 6, 7 }) |delta| {
+            errdefer std.debug.print("file {d}, delta {d}\n", .{ fi, delta });
+            const at = rstAt(fixture, 3);
+            const data = try allocator.dupe(u8, fixture);
+            defer allocator.free(data);
+            data[at + 1] = 0xd0 + ((data[at + 1] - 0xd0 + delta) & 7);
+            var report = try jpegz.validate(allocator, data);
+            defer report.deinit(allocator);
+            errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+            try std.testing.expectEqual(@as(usize, 1), fails(report.findings.items));
+            for (report.findings.items) |f| if (f.severity == .fail) {
+                try std.testing.expectEqual(jpegz.FindingCode.restart_marker_unexpected, f.code);
+                try std.testing.expectEqual(@as(?u64, at), f.offset);
+                try std.testing.expect(f.offset_is_exact);
+            };
+            var got = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true });
+            defer got.deinit(allocator);
+            try std.testing.expectEqualSlices(u8, clean.pixels, got.pixels);
+        }
+    }
+}
+
+test "SOF3 validation records each damaged interval and goes on" {
+    // Intervals 5 and 40 of 64 start with sixteen 1 bits, which no code can
+    // begin: one 74 at each, exact, and nothing else. The walk used to stop
+    // at the first.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg");
+    var data = try allocator.dupe(u8, fixture);
+    defer allocator.free(data);
+    var starts: [2]usize = undefined;
+    for ([_]usize{ 5, 40 }, 0..) |i, k| {
+        const span = h.interval(data, h.Parsed.of(data).scans[0].entropy, i);
+        starts[k] = span[0];
+        const next = try h.splice(allocator, data, span, &.{ 0xff, 0x00, 0xff, 0x00 });
+        allocator.free(data);
+        data = next;
+    }
+    var report = try jpegz.validate(allocator, data);
+    defer report.deinit(allocator);
+    errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+    try std.testing.expect(!report.isValid());
+    try std.testing.expectEqual(@as(usize, 2), fails(report.findings.items));
+    var k: usize = 0;
+    for (report.findings.items) |f| if (f.severity == .fail) {
+        try std.testing.expectEqual(jpegz.FindingCode.entropy_decode_invalid, f.code);
+        try std.testing.expectEqual(@as(?u64, starts[k]), f.offset);
+        try std.testing.expect(f.offset_is_exact);
+        k += 1;
+    };
+}
+
+/// A copy of `data` whose frame claims `height` lines.
+fn withHeight(allocator: std.mem.Allocator, data: []const u8, height: u16) ![]u8 {
+    const out = try allocator.dupe(u8, data);
+    var pos: usize = 2;
+    while (pos + 4 <= out.len) {
+        const m = out[pos + 1];
+        if (m == 0xc0 or m == 0xc1 or m == 0xc2 or m == 0xc3) {
+            std.mem.writeInt(u16, out[pos + 5 ..][0..2], height, .big);
+            return out;
+        }
+        pos += 2 + ((@as(usize, out[pos + 2]) << 8) | out[pos + 3]);
+    }
+    unreachable;
+}
+
+fn stops(items: []const jpegz.Finding) usize {
+    var n: usize = 0;
+    for (items) |f| n += @intFromBool(std.mem.startsWith(u8, f.detail orelse "", "decoding stopped"));
+    return n;
+}
+
+test "a scan whose data ends early is not taken for a damaged table" {
+    // The frame claims many more lines than the data holds, so thousands of
+    // restart intervals follow the data's end. They are not data: no
+    // interval after the end is judged, and no table damage is hypothesized
+    // (each used to count the same bytes again, until a persistence stop
+    // named the Huffman table).
+    const allocator = std.testing.allocator;
+    {
+        // SOF3 validation: EOI where an RST belongs is 56, and nothing else.
+        const data = try withHeight(allocator, @embedFile("fixtures/huffman_restart_64x64_rgb_lossless_p1_rst1.jpg"), 8192);
+        defer allocator.free(data);
+        var report = try jpegz.validate(allocator, data);
+        defer report.deinit(allocator);
+        errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+        try std.testing.expectEqual(@as(usize, 0), stops(report.findings.items));
+        try std.testing.expectEqual(@as(usize, 1), fails(report.findings.items));
+        for (report.findings.items) |f| if (f.severity == .fail) try std.testing.expectEqual(jpegz.FindingCode.restart_marker_missing, f.code);
+    }
+    {
+        // Sequential: the last interval with data is damaged at its start,
+        // so the decoder abandons it at EOI and passes the 4,032 intervals
+        // the frame claims after it, each ending where its data did.
+        const tall = try withHeight(allocator, @embedFile("fixtures/baseline_128x128_dri4.jpg"), 8192);
+        defer allocator.free(tall);
+        const span = h.interval(tall, h.Parsed.of(tall).scans[0].entropy, 63);
+        try std.testing.expect(span[1] - span[0] > 20);
+        const data = try h.splice(allocator, tall, .{ span[0], span[0] + 2 }, &.{ 0xff, 0x00, 0xff, 0x00 });
+        defer allocator.free(data);
+        var sink = jpegz.FindingsSink.init(allocator);
+        defer sink.deinit();
+        var image = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = &sink });
+        defer image.deinit(allocator);
+        errdefer for (sink.items()) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+        try std.testing.expectEqual(@as(usize, 0), stops(sink.items()));
+    }
+}
+
+test "an RST in a scan without a restart interval is named as such" {
+    // DRI 0: an RST before EOI cuts the data short (a premature end), and
+    // the RST itself is 57 with a text that does not place it after the
+    // final MCU.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/lossless_16x16_gray_dri.jpg");
+    // Drop the DRI segment, so the RSTs stand in a scan without restarts.
+    var pos: usize = 2;
+    while (!(fixture[pos] == 0xff and fixture[pos + 1] == 0xdd)) pos += 2 + ((@as(usize, fixture[pos + 2]) << 8) | fixture[pos + 3]);
+    const data = try std.mem.concat(allocator, u8, &.{ fixture[0..pos], fixture[pos + 6 ..] });
+    defer allocator.free(data);
+    var report = try jpegz.validate(allocator, data);
+    defer report.deinit(allocator);
+    errdefer for (report.findings.items) |f| std.debug.print("  {t} {?d} {s}\n", .{ f.code, f.offset, f.detail orelse "" });
+    var named: usize = 0;
+    for (report.findings.items) |f| if (f.code == .restart_marker_unexpected) {
+        named += 1;
+        try std.testing.expectEqualStrings("restart marker in a scan without a restart interval (DRI 0)", f.detail.?);
+    };
+    try std.testing.expectEqual(@as(usize, 1), named);
+}

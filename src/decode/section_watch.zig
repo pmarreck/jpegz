@@ -104,6 +104,28 @@ pub const SectionWatch = struct {
         return .none;
     }
 
+    /// At a restart boundary of a tolerant walk: record the interval that
+    /// began at file offset `start` and ends at `end`, run the repair search
+    /// when called for (`layout` null means the scan has none), and record
+    /// the finding when the evidence stops the scan. True when it does: the
+    /// caller then leaves the rest of the scan undecoded.
+    pub fn atBoundary(self: *SectionWatch, data: []const u8, scan_at: usize, layout: ?*const repair_mod.Layout, failed: bool, start: u64, end: u64, sink: ?*FindingsSink) !bool {
+        if (self.stopped) return false;
+        switch (self.endInterval(failed, start, end)) {
+            .none => return false,
+            .suspect => {
+                const l = layout orelse return false;
+                var fb: [16]u64 = undefined;
+                var gb: [3]u64 = undefined;
+                const r = repair_mod.search(data, scan_at, l.*, self.samples(true, &fb), self.samples(false, &gb), self.recentFailures()) orelse return false;
+                try self.reportRepair(sink, r, data, scan_at);
+            },
+            .persistent => try self.reportPersistent(sink, data, scan_at),
+        }
+        self.stopped = true;
+        return true;
+    }
+
     fn drop(self: *SectionWatch) void {
         self.count -= 1;
         self.count_failed -= @intFromBool(self.failed[self.head]);

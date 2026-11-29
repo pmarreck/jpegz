@@ -187,16 +187,17 @@ pub fn handleRstResync(
                     .{ expected_rst.* - 0xD0, expected_rst.*,
                        br.marker_byte - 0xD0, br.marker_byte })
                     catch buf[0..0];
-                sink.emit(.warn, .restart_marker_unexpected,
-                    @intCast(base + br.byte_pos), detail) catch return error.OutOfMemory;
+                // Exact: the reader is at the marker.
+                sink.emitExact(.warn, .restart_marker_unexpected,
+                    base + br.byte_pos, detail) catch return error.OutOfMemory;
             };
             reported = true;
             // libjpeg's jpeg_resync_to_restart (jdmarker.c), by the distance
             // from the expected RSTn to the RSTm found:
-            switch ((br.marker_byte -% expected_rst.*) & 0x07) {
+            switch (restart_resync.decide(br, expected_rst.*)) {
                 // One or two ahead: leave the marker, so the expected interval
                 // decodes as empty and later intervals keep their positions.
-                1, 2 => {
+                .ahead => {
                     prev_dc.* = .{ 0, 0, 0, 0 };
                     mcus_since_rst.* = 0;
                     expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
@@ -205,7 +206,7 @@ pub fn handleRstResync(
                 },
                 // One or two behind: a stale marker. Skip to the next one and
                 // decide again.
-                6, 7 => {
+                .behind => {
                     br.skipPastMarker();
                     var i = br.byte_pos;
                     while (i + 1 < br.data.len and !(br.data[i] == 0xFF and br.data[i + 1] != 0x00 and br.data[i + 1] != 0xFF)) i += 1;
@@ -213,11 +214,9 @@ pub fn handleRstResync(
                     br.seekToMarker();
                     continue;
                 },
-                // Too far either way: take it as the expected marker.
-                else => {
-                    expected_rst.* = br.marker_byte;
-                    break;
-                },
+                // The expected marker's place, or too far either way: discard
+                // it and keep the count (restart_resync.zig).
+                .take => break,
             }
         }
         if (br.marker_byte == 0xD9) {

@@ -217,30 +217,14 @@ pub fn decodeWithOptions(allocator: Allocator, data: []const u8, options: Decode
 const parseSegmentLength = @import("segment.zig").parseSegmentLength;
 
 /// At a restart boundary of a tolerant decode: evidence of a damaged
-/// Huffman table stops the scan (owner, 2026-11-28; section_watch.zig,
-/// table_repair.zig), and the rest of its samples reconstruct with zero
-/// differences.
+/// Huffman table stops the scan (owner, 2026-11-28; section_watch.zig), and
+/// the rest of its samples reconstruct with zero differences.
 fn watchBoundary(data: []const u8, br: *bitstream.BitReader, entropy_start: usize, watch: *SectionWatch, abandoned: *bool, interval_start: u64, layout: *const table_repair.Layout, sink: ?*findings_mod.FindingsSink) Error!void {
     if (watch.stopped) return;
     const failed = abandoned.* or !table_repair.boundaryClean(br);
-    const stop = switch (watch.endInterval(failed, interval_start, entropy_start + br.byte_pos)) {
-        .none => false,
-        .suspect => found: {
-            var fb: [16]u64 = undefined;
-            var gb: [3]u64 = undefined;
-            const r = table_repair.search(data, entropy_start, layout.*, watch.samples(true, &fb), watch.samples(false, &gb), watch.recentFailures()) orelse break :found false;
-            try watch.reportRepair(sink, r, data, entropy_start);
-            break :found true;
-        },
-        .persistent => persistent: {
-            try watch.reportPersistent(sink, data, entropy_start);
-            break :persistent true;
-        },
-    };
-    if (!stop) return;
+    if (!try watch.atBoundary(data, entropy_start, layout, failed, interval_start, entropy_start + br.byte_pos, sink)) return;
     br.skipToScanEnd();
     abandoned.* = true;
-    watch.stopped = true;
 }
 
 /// One difference (T.81 H.1.2.2): a Huffman-coded category, then that many
@@ -394,6 +378,9 @@ fn decodeScan(
                 // marker. Any marker but an RST ends the scan, so its
                 // remaining intervals stay abandoned.
                 if (abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7)) {
+                    // Its later intervals are not data, so they are not
+                    // judged either.
+                    watch.stopped = true;
                     rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
                     rst.samples_since = 0;
                     rst.force_initial = true;
@@ -438,10 +425,22 @@ fn decodeScan(
                         if (options.findings_sink) |sink| {
                             var buf: [96]u8 = undefined;
                             const detail = std.fmt.bufPrint(&buf, "expected RST{d} (0x{x:0>2}) but got RST{d} (0x{x:0>2})", .{ rst.expected_rst - 0xD0, rst.expected_rst, br.marker_byte - 0xD0, br.marker_byte }) catch buf[0..0];
-                            sink.emit(.warn, .restart_marker_unexpected, @intCast(entropy_start + br.byte_pos), detail) catch return error.OutOfMemory;
+                            // Exact: the reader is at the marker.
+                            sink.emitExact(.warn, .restart_marker_unexpected, entropy_start + br.byte_pos, detail) catch return error.OutOfMemory;
                         }
-                        rst.expected_rst = 0xD0 + ((br.marker_byte - 0xD0 + 1) & 0x07);
-                        br.skipPastMarker();
+                        // libjpeg's resync (restart_resync.zig): stale markers
+                        // are skipped, a marker one or two ahead is left for
+                        // the next boundary (this interval is missing, so its
+                        // samples reconstruct with zero differences), and the
+                        // count stays the decoder's own.
+                        var action = restart_resync.decide(&br, rst.expected_rst);
+                        while (action == .behind) {
+                            br.skipPastMarker();
+                            br.abandonToMarker();
+                            action = if (br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7) restart_resync.decide(&br, rst.expected_rst) else .ahead;
+                        }
+                        if (action == .take) br.skipPastMarker() else abandoned = true;
+                        rst.expected_rst = 0xD0 + ((rst.expected_rst - 0xD0 + 1) & 0x07);
                         rst.samples_since = 0;
                         rst.force_initial = true;
                     } else {
@@ -506,7 +505,14 @@ fn decodeScan(
     };
     if (marker) |m| if (m >= 0xD0 and m <= 0xD7) {
         if (!options.lenient) return error.BackendError;
-        if (options.findings_sink) |sink| try sink.emitExact(.fail, .restart_marker_unexpected, entropy_start + br.byte_pos, "restart marker after the final MCU of the scan");
+        // As in the SOF3 validator's walk (lossless_walk.zig).
+        const detail = if (restart_interval == 0)
+            "restart marker in a scan without a restart interval (DRI 0)"
+        else if (abandoned)
+            "restart marker where the scan's data should end"
+        else
+            "restart marker after the final MCU of the scan";
+        if (options.findings_sink) |sink| try sink.emitExact(.fail, .restart_marker_unexpected, entropy_start + br.byte_pos, detail);
     };
     if (options.findings_sink) |sink| try out_of_range.report(sink, precision, pt);
     // T.81 A.4: "The output of the decoder is rescaled by multiplying by

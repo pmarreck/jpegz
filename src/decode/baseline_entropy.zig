@@ -58,23 +58,12 @@ fn restartBoundary(data: []const u8, br: *bitstream.BitReader, base: usize, expe
     // 2026-11-28; section_watch.zig, table_repair.zig).
     if (!state.watch.stopped) {
         const failed = state.abandoned or state.truncation_seen or !table_repair.boundaryClean(br);
-        switch (state.watch.endInterval(failed, interval_start.*, base + br.byte_pos)) {
-            .none => {},
-            .suspect => {
-                var fb: [16]u64 = undefined;
-                var gb: [3]u64 = undefined;
-                if (table_repair.search(data, base, layout.*, state.watch.samples(true, &fb), state.watch.samples(false, &gb), state.watch.recentFailures())) |r| {
-                    try state.watch.reportRepair(options.findings_sink, r, data, base);
-                    stopScan(br, state);
-                }
-            },
-            .persistent => {
-                try state.watch.reportPersistent(options.findings_sink, data, base);
-                stopScan(br, state);
-            },
-        }
+        if (try state.watch.atBoundary(data, base, layout, failed, interval_start.*, base + br.byte_pos, options.findings_sink)) stopScan(br, state);
     }
     if (state.watch.stopped or (state.abandoned and !(br.marker_seen and br.marker_byte >= 0xD0 and br.marker_byte <= 0xD7))) {
+        // The scan's data has ended: its later intervals are not data, so
+        // they are not judged either.
+        state.watch.stopped = true;
         mcus_since_rst.* = 0;
         expected_rst.* = 0xD0 + ((expected_rst.* - 0xD0 + 1) & 0x07);
         return;

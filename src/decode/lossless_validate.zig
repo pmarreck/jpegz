@@ -14,6 +14,8 @@ const parseSegmentLength = @import("segment.zig").parseSegmentLength;
 
 const lframe = @import("lossless_frame.zig");
 const recon_mod = @import("lossless_recon.zig");
+const table_repair = @import("table_repair.zig");
+const Walk = @import("lossless_walk.zig").Walk;
 const RestartCtx = lframe.RestartCtx;
 const ComponentInfo = lframe.ComponentInfo;
 const FrameInfo = lframe.FrameInfo;
@@ -133,63 +135,63 @@ pub fn validateEntropy(allocator: Allocator, data: []const u8, start: usize, fra
     var br = bitstream.BitReader.init(data[start..]);
     // Update the cursor even when lookahead encountered an early marker.
     errdefer offset.* = start + br.byte_pos;
-    var expected_rst: u8 = 0xd0;
+    // Faults are recorded and the walk goes on (lossless_walk.zig).
+    var layout: table_repair.Layout = .{ .kind = .lossless, .n_blocks = 0, .mcus = restart, .precision = frame.precision };
+    for (scan.comp_indices[0..scan.num_components]) |ci| {
+        const comp = frame.components[ci];
+        const count = if (interleaved) @as(usize, comp.h_factor) * comp.v_factor else 1;
+        for (0..count) |_| {
+            layout.blocks[layout.n_blocks] = .{ .dc = @truncate(comp.dc_table) };
+            layout.n_blocks += 1;
+        }
+    }
+    var walk = Walk.init(start, sink, layout);
     for (0..columns * rows) |mcu| {
         if (restart != 0 and mcu != 0 and mcu % restart == 0) {
-            const marker = br.finishHuffmanSegment() catch |err| try zeroPadMarker(&br, err, start, sink);
-            if (marker == 0xdc) return error.NotImplemented;
-            // As on the sequential path: a wrong RSTm is 57, another marker 56.
-            if (marker != expected_rst) {
-                var buf: [64]u8 = undefined;
-                const at = start + br.byte_pos;
-                if (marker >= 0xd0 and marker <= 0xd7) {
-                    try sink.emitExact(.fail, .restart_marker_unexpected, at, std.fmt.bufPrint(&buf, "expected RST{d} (0x{x:0>2}) but got RST{d} (0x{x:0>2})", .{ expected_rst - 0xd0, expected_rst, marker - 0xd0, marker }) catch buf[0..0]);
-                } else {
-                    try sink.emitExact(.fail, .restart_marker_missing, at, std.fmt.bufPrint(&buf, "marker 0x{x:0>2} where RST{d} belongs", .{ marker, expected_rst - 0xd0 }) catch buf[0..0]);
-                }
-                return error.InvalidMarker;
-            }
-            br.skipPastMarker();
-            expected_rst = 0xd0 + ((expected_rst - 0xd0 + 1) & 7);
+            try walk.boundary(data, &br);
             recon.restart(mcu / columns);
         }
-        const mcu_mark = br.mark();
-        for (scan.comp_indices[0..scan.num_components], 0..) |ci, si| {
-            const comp = frame.components[ci];
-            const count = if (interleaved) @as(usize, comp.h_factor) * comp.v_factor else 1;
-            for (0..count) |k| {
-                const code_mark = br.mark();
-                const category = tables[comp.dc_table].?.decode(&br) catch return dataFault(&br, start, sink, code_mark);
-                if (category > 16) {
-                    // Validate 2026-11-22: 58, exact at the code.
-                    var buf: [80]u8 = undefined;
-                    try sink.emitExact(.fail, .dct_coefficient_overflow, start + br.markOffset(code_mark), std.fmt.bufPrint(&buf, "difference category {d} exceeds 16 (T.81 H.1.2.2)", .{category}) catch buf[0..0]);
-                    return error.BackendError;
+        if (!walk.abandoned) mcu_samples: {
+            const mcu_mark = br.mark();
+            for (scan.comp_indices[0..scan.num_components], 0..) |ci, si| {
+                const comp = frame.components[ci];
+                const count = if (interleaved) @as(usize, comp.h_factor) * comp.v_factor else 1;
+                for (0..count) |k| {
+                    const code_mark = br.mark();
+                    const category = tables[comp.dc_table].?.decode(&br) catch {
+                        try walk.fault(&br, dataFault(&br, start, sink, code_mark), comp.dc_table);
+                        break :mcu_samples;
+                    };
+                    if (category > 16) {
+                        // Validate 2026-11-22: 58, exact at the code.
+                        var buf: [80]u8 = undefined;
+                        try sink.emitExact(.fail, .dct_coefficient_overflow, start + br.markOffset(code_mark), std.fmt.bufPrint(&buf, "difference category {d} exceeds 16 (T.81 H.1.2.2)", .{category}) catch buf[0..0]);
+                        try walk.fault(&br, error.BackendError, comp.dc_table);
+                        break :mcu_samples;
+                    }
+                    // H.1.2.2: category16 carries no amplitude; other nonzero
+                    // categories carry that many bits. Predictor4 can exceed P.
+                    var diff: i32 = 0;
+                    if (category == 16) {
+                        diff = 32768;
+                    } else if (category > 0) {
+                        const bits = br.readBits(@intCast(category)) catch {
+                            try walk.fault(&br, dataFault(&br, start, sink, null), comp.dc_table);
+                            break :mcu_samples;
+                        };
+                        diff = huffman.extendSign(bits, @intCast(category));
+                    }
+                    if (recon.sample(si, k, mcu % columns, mcu / columns, diff)) |value|
+                        recon.out_of_range.note(comp.id, value, start + br.markOffset(mcu_mark));
                 }
-                // H.1.2.2: category16 carries no amplitude; other nonzero
-                // categories carry that many bits. Predictor4 can exceed P.
-                var diff: i32 = 0;
-                if (category == 16) {
-                    diff = 32768;
-                } else if (category > 0) {
-                    const bits = br.readBits(@intCast(category)) catch return dataFault(&br, start, sink, null);
-                    diff = huffman.extendSign(bits, @intCast(category));
-                }
-                if (recon.sample(si, k, mcu % columns, mcu / columns, diff)) |value|
-                    recon.out_of_range.note(comp.id, value, start + br.markOffset(mcu_mark));
             }
         }
         if ((mcu + 1) % columns == 0) recon.endMcuRow();
     }
-    const marker = br.finishHuffmanSegment() catch |err| try zeroPadMarker(&br, err, start, sink);
-    if (marker == 0xdc) return error.NotImplemented;
-    if (marker >= 0xd0 and marker <= 0xd7) {
-        try sink.emitExact(.fail, .restart_marker_unexpected, start + br.byte_pos, "restart marker after the final MCU of the scan");
-        return error.InvalidMarker;
-    }
-    // Only a scan read to its end is judged: after a fault the samples may
+    try walk.end(&br);
+    // Only a scan read without a fault is judged: after one the samples may
     // be the damage's, not the writer's.
-    try recon.out_of_range.report(sink, frame.precision, scan.point_transform);
+    if (!walk.faulted) try recon.out_of_range.report(sink, frame.precision, scan.point_transform);
     return start + br.byte_pos;
 }
 
