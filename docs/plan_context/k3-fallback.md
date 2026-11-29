@@ -57,3 +57,27 @@ The owner's rules bear on both sides:
 - Against copying blindly: "We don't copy faulty oracle behavior." The
   substitution here is verified (clean decode or typed faults) and
   recorded, not silent.
+
+## Validate's position (2026-11-29, pending the owner)
+
+Agree, for tolerant decoding only. The fill changes no severity: 69 stays
+FAIL at the Td/Ta byte, and never takes the known_defect grade on this path,
+which belongs only to the full no-DHT sequential signature. What the fill
+buys is reach: damage after the missing table gets reported typed instead
+of hiding behind the residue.
+
+The 69 detail carries the outcome:
+- "decodes completely with the T.81 K.3 table": 69 alone for that scan;
+- "does not decode cleanly with the T.81 K.3 table (first fault at byte
+  N)": still one 69, with no separate 51, 74 or overflow records from data
+  decoded under the substituted table. A fault under a guessed table is
+  evidence against the guess, not independent damage. When a fault cannot
+  be attributed to the substituted table rather than a defined one,
+  attribute it to the substitution.
+
+Other scans, and components whose tables a DHT did define, report their
+own findings as usual. Destinations 2 and 3 stay undecodable. Strict
+decoding is unchanged.
+
+Still to check when implementing: in the four evidence files with an
+entropy fault, does each fault fall in a substituted table's data?
