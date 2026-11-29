@@ -67,6 +67,11 @@ pub const JxlDetail = enum(i32) {
 	jhgm_color_encoding = 6,
 	in_gain_map = 7,
 	jhgm_no_gain_map = 8,
+	/// jxli frame-index boxes (libjxlz 50fd4022 and 1fccbd1e, validate
+	/// 2026-11-29); the layout follows libjxl's writer.
+	jxli_syntax = 9,
+	jxli_frame_mismatch = 10,
+	jxli_after_codestream = 11,
 };
 
 test "JxlDetail mirrors libjxlz's detail enum exactly" {
@@ -93,6 +98,9 @@ pub fn detailText(detail: JxlDetail) ?[]const u8 {
 		.jhgm_color_encoding => "the jhgm gain-map color encoding does not parse within its bytes (layout per libjxl's reader)",
 		.in_gain_map => "in the gain-map codestream or compressed ICC inside a jhgm box",
 		.jhgm_no_gain_map => "a jhgm box whose lengths all fit holds no gain-map codestream (layout per libjxl's reader)",
+		.jxli_syntax => "a jxli frame index breaks its grammar: an overlong or non-minimal varint, no entries, fields past the box, or bytes after the last entry (layout per libjxl's writer)",
+		.jxli_frame_mismatch => "a jxli frame index does not match the decoded frames: an offset misses a frame group start, the first entry is not frame 0, or the frame counts do not add up (layout per libjxl's writer)",
+		.jxli_after_codestream => "the trailing bytes are one complete jxli box whose index matches the frames, as libjxl appends when frame indexing is on without a container",
 	};
 }
 
@@ -107,7 +115,7 @@ pub fn originFor(raw_code: i32, detail: JxlDetail) ?JxlOrigin {
 		// complete, is a writer's size error (owner, 2026-11-28).
 		2 => switch (detail) {
 			.codestream_box_overrun => .warn,
-			.none, .par2, .zero_fill, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map => .fail,
+			.none, .par2, .zero_fill, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map, .jxli_syntax, .jxli_frame_mismatch, .jxli_after_codestream => .fail,
 		},
 		// jxlp fragments out of index order in a version-1 container
 		// (owner, 2026-11-28: "WARN, like box sizes").
@@ -115,12 +123,12 @@ pub fn originFor(raw_code: i32, detail: JxlDetail) ?JxlOrigin {
 		// every field (validate, 2026-11-29); bundle damage is FAIL.
 		3 => switch (detail) {
 			.jxlp_out_of_order, .jhgm_no_gain_map => .warn,
-			.none, .par2, .zero_fill, .codestream_box_overrun, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map => .fail,
+			.none, .par2, .zero_fill, .codestream_box_overrun, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jxli_syntax, .jxli_frame_mismatch, .jxli_after_codestream => .fail,
 		},
 		// Inside a gain map, trailing bytes are never a PAR2 trailer.
 		19 => switch (detail) {
 			.par2 => .info,
-			.none, .zero_fill, .codestream_box_overrun, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map => .warn,
+			.none, .zero_fill, .codestream_box_overrun, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map, .jxli_syntax, .jxli_frame_mismatch, .jxli_after_codestream => .warn,
 		},
 		else => null,
 	};
