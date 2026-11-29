@@ -208,7 +208,8 @@ pub const FindingCode = enum(u32) {
 	// validate-approved 2026-11-22. An SOS Td or Ta outside T.81 Table B.3,
 	// exact at the byte; detail names the component, selector and value.
 	// FAIL above 3 (no such destination); WARN for 2 or 3 in a baseline
-	// frame when that table is defined. Lossless Ta is not judged.
+	// frame when that table is defined. Lossless Ta other than 0 (validate,
+	// 2026-11-29): WARN for 1 to 3, FAIL above 3.
 	sos_table_selector_invalid = 75,
 	// validate-assigned 2026-11-28. INFO, exact at a scan's SOS marker: the
 	// scan was not decoded or judged because of an earlier skipped invalid

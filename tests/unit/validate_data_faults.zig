@@ -219,16 +219,50 @@ test "SOS table selectors outside T.81 Table B.3 are finding 75 (validate 2026-1
 		}
 	}
 	{
-		// Lossless: Td is judged; Ta is not (Table B.3 gives 0).
+		// Lossless (validate, 2026-11-29): Table B.3 gives Ta = 0, and no
+		// lossless decode reads it. Every selector byte: Td or Ta past 3 is
+		// one FAIL; otherwise a Ta of 1 to 3 is one WARN, and the file stays
+		// valid. The codec check parses past Ta, so a Ta alone leaves nothing
+		// untyped (mutants t3269, t4012 and t4254 used to leave "InvalidMarker").
 		const sel_ll = findMarker(fixture_lossless_4x4_gray8, 0xda).? + 6;
-		for ([_]struct { value: u8, fails: usize }{ .{ .value = 0x01, .fails = 0 }, .{ .value = 0x0f, .fails = 0 }, .{ .value = 0x40, .fails = 1 } }) |case| {
+		for (0..256) |value| {
+			errdefer std.debug.print("lossless Td/Ta 0x{x:0>2}\n", .{value});
+			const td = value >> 4;
+			const ta = value & 15;
 			const data = try allocator.dupe(u8, fixture_lossless_4x4_gray8);
 			defer allocator.free(data);
-			data[sel_ll] = case.value;
+			data[sel_ll] = @intCast(value);
 			var report = try jpegz.validate(allocator, data);
 			defer report.deinit(allocator);
-			try std.testing.expectEqual(case.fails, try countCode(report, .sos_table_selector_invalid, .fail, sel_ll));
+			const fails: usize = @intFromBool(td > 3 or ta > 3);
+			const warns: usize = @intFromBool(fails == 0 and ta != 0);
+			var got = [2]usize{ 0, 0 };
+			for (report.findings.items) |f| if (f.code == .sos_table_selector_invalid) {
+				try std.testing.expect(f.offset_is_exact);
+				try std.testing.expectEqual(@as(?u64, sel_ll), f.offset);
+				got[@intFromBool(f.severity == .warn)] += 1;
+			};
+			try std.testing.expectEqual(fails, got[0]);
+			try std.testing.expectEqual(warns, got[1]);
+			// Td 1 to 3 names a DC table this file does not define: SOF3 has
+			// no finding 69 yet, only the codec check's residue (PLAN).
+			if (td == 0) for (report.findings.items) |f| try std.testing.expect(f.detail == null or !std.mem.eql(u8, f.detail.?, "InvalidMarker"));
+			if (td == 0 and ta <= 3) try std.testing.expect(report.isValid());
 		}
+		var buf: [96]u8 = undefined;
+		const data = try allocator.dupe(u8, fixture_lossless_4x4_gray8);
+		defer allocator.free(data);
+		data[sel_ll] = 0x0b;
+		var report = try jpegz.validate(allocator, data);
+		defer report.deinit(allocator);
+		const cs = fixture_lossless_4x4_gray8[sel_ll - 1];
+		var found = false;
+		for (report.findings.items) |f| if (f.code == .sos_table_selector_invalid) {
+			try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "SOS component {d}: ta=11 in a lossless scan (T.81 Table B.3: 0)", .{cs}), f.detail.?);
+			try std.testing.expect(f.offset_is_exact);
+			found = true;
+		};
+		try std.testing.expect(found);
 	}
 }
 

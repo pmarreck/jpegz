@@ -120,8 +120,8 @@ pub fn parseDht(
 /// `lenient` (tolerant decoding) leaves Ta unchecked: T.81 Table B.3 gives
 /// 0 for lossless, but no lossless scan reads it, so a tolerant decode parses
 /// past any value, as libjpeg-turbo does. Strict decoding rejects it.
-/// (Whether validation judges it is validate's call: lossless Ta was "not
-/// judged" as of 2026-11-22.)
+/// Validation's codec check passes true too: the marker walk judges it
+/// (finding 75: WARN for 1 to 3, FAIL above 3; validate, 2026-11-29).
 pub fn parseSos(data: []const u8, pos: usize, frame: *FrameInfo, lenient: bool) Error!ScanInfo {
     const seg_len = parseSegmentLength(data, pos);
     if (seg_len < 6 or pos + seg_len > data.len) return error.TruncatedStream;

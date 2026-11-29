@@ -109,7 +109,9 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
     // Table B.3, exact at the byte. Above 3 no destination exists:
     // FAIL. In a baseline (SOF0) frame, 2 or 3 naming a defined table
     // breaks a baseline limit: WARN; an undefined table is finding 69's.
-    // Lossless Ta (B.3 gives 0) is not judged; JPEG-LS has no Td/Ta.
+    // Lossless Ta (validate, 2026-11-29): B.3 gives 0, and no lossless
+    // decode reads it, so 1 to 3 is WARN and above 3 FAIL as everywhere.
+    // JPEG-LS has no Td/Ta.
     if (w.seen_sof and w.report.variant != .jpegls and seg_body_start < seg_end) {
         const scan_ns = w.data[seg_body_start];
         const lossless = w.report.variant == .lossless_huffman or w.report.variant == .lossless_arithmetic;
@@ -118,11 +120,17 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             const td = w.data[at] >> 4;
             const ta = w.data[at] & 0x0F;
             const td_bad = td > 3;
-            const ta_bad = !lossless and ta > 3;
-            var dbuf: [112]u8 = undefined;
+            const ta_bad = ta > 3;
+            var dbuf: [136]u8 = undefined;
             if (td_bad or ta_bad) {
-                const detail = sf.selectorDetail(&dbuf, w.data[at - 1], td, ta, td_bad, ta_bad);
+                const detail = if (lossless and ta != 0)
+                    sf.losslessTaDetail(&dbuf, w.data[at - 1], td, ta, td_bad)
+                else
+                    sf.selectorDetail(&dbuf, w.data[at - 1], td, ta, td_bad, ta_bad);
                 try addExactFinding(&w.report, w.allocator, .sos_table_selector_invalid, at, detail);
+            } else if (lossless and ta != 0) {
+                try addFinding(&w.report, w.allocator, .warn, .sos_table_selector_invalid, at, sf.losslessTaDetail(&dbuf, w.data[at - 1], td, ta, false));
+                w.report.findings.items[w.report.findings.items.len - 1].offset_is_exact = true;
             } else if (w.report.variant == .baseline_huffman and
                 ((td >= 2 and w.dht_defined[0][td]) or (ta >= 2 and w.dht_defined[1][ta])))
             {

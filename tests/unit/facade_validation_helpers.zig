@@ -21,7 +21,8 @@ test "SOF3 header constraints preserve lossless precision and bound parser indic
 		.{ .offset = 39, .value = 17, .verdict = .corrupt },
 		.{ .offset = 44, .value = 4, .verdict = .corrupt },
 		.{ .offset = 46, .value = 0x40, .verdict = .corrupt },
-		.{ .offset = 46, .value = 1, .verdict = .corrupt },
+		// Ta = 1 in a lossless scan: WARN 75, still valid (validate, 2026-11-29).
+		.{ .offset = 46, .value = 1, .verdict = .valid },
 		.{ .offset = 47, .value = 1, .verdict = .corrupt },
 		.{ .offset = 50, .value = 1, .verdict = .corrupt },
 		.{ .offset = 51, .value = 0x10, .verdict = .corrupt },

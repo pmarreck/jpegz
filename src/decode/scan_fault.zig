@@ -30,6 +30,15 @@ pub fn selectorDetail(buf: []u8, cs: u8, td: u8, ta: u8, td_bad: bool, ta_bad: b
         std.fmt.bufPrint(buf, "SOS component {d}: {s}={d} names no table destination (T.81 Table B.3: 0..3)", .{ cs, if (td_bad) "td" else "ta", if (td_bad) td else ta })) catch "SOS Td/Ta outside T.81 Table B.3";
 }
 
+/// Finding detail for a nonzero Ta in a lossless scan (T.81 Table B.3
+/// gives 0), with a Td past 3 named too when `td_bad`.
+pub fn losslessTaDetail(buf: []u8, cs: u8, td: u8, ta: u8, td_bad: bool) []const u8 {
+    return (if (td_bad)
+        std.fmt.bufPrint(buf, "SOS component {d}: td={d} names no table destination (T.81 Table B.3: 0..3), and ta={d} in a lossless scan (B.3: 0)", .{ cs, td, ta })
+    else
+        std.fmt.bufPrint(buf, "SOS component {d}: ta={d} in a lossless scan (T.81 Table B.3: 0)", .{ cs, ta })) catch "SOS Ta in a lossless scan is not 0 (T.81 Table B.3)";
+}
+
 /// Finding detail for an AC scan coding more than one component.
 pub fn acNsDetail(buf: []u8, ss: u8, ns: u8) []const u8 {
     return std.fmt.bufPrint(buf, "AC scan (Ss={d}) has Ns={d}; AC scans code one component (T.81 G.1.1.1.1)", .{ ss, ns }) catch "AC scans code one component (T.81 G.1.1.1.1)";
