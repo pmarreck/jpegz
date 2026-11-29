@@ -459,7 +459,9 @@ test "progressive Huffman data faults are typed: 74, 58, 8, 57 and truncated_str
 		var hits: usize = 0;
 		for (sink.items()) |f| if (f.code == .truncated_stream) {
 			hits += 1;
-			try std.testing.expect(f.offset_is_exact and f.offset.? == end);
+			// The end of the data is not a byte of the input: not exact, as
+			// the marker walk reports it.
+			try std.testing.expect(!f.offset_is_exact and f.offset.? == end);
 			try std.testing.expectEqualStrings("file ends after a progressive scan, with no marker", f.detail.?);
 		};
 		try std.testing.expectEqual(@as(usize, 1), hits);

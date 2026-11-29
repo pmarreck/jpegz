@@ -417,13 +417,22 @@ pub fn decodeOneScan(
     // Recovered truncation already has a warning; its unfinished EOB counter
     // is not proof of an overlong run. Completed geometry must consume both
     // the EOB run and every entropy bit except all-one byte padding.
+    if (!recovery.truncated and eob_run != 0) {
+        // Validate 2026-11-22: 74, at the scan end (the EOBRUN code's
+        // position is not tracked), labeled as the scan end.
+        if (options.findings_sink) |sink| try sink.emit(.fail, .entropy_decode_invalid, @intCast(entropy_start + br.byte_pos), "scan end: EOB run continues past the scan's last block");
+        if (!options.lenient) return error.BackendError;
+        // Tolerant decoding (owner, 2026-11-28) keeps going, but the run's
+        // excess shows the scan's data is inconsistent somewhere before it:
+        // the scan is abandoned like any other fault. Its band is unknown
+        // to later refinements (not judged, rather than faults attributed
+        // to undamaged scans), and its remaining bytes belong to this fault.
+        recovery.watch.fault();
+        br.abandonToMarker();
+        recovery.abandoned_any = true;
+        recovery.truncated = true;
+    }
     if (!recovery.truncated) {
-        if (eob_run != 0) {
-            // Validate 2026-11-22: 74, at the scan end (the EOBRUN code's
-            // position is not tracked), labeled as the scan end.
-            if (options.findings_sink) |sink| try sink.emit(.fail, .entropy_decode_invalid, @intCast(entropy_start + br.byte_pos), "scan end: EOB run continues past the scan's last block");
-            return error.BackendError;
-        }
         _ = br.finishHuffmanSegment() catch |err| zero: {
             if (err == error.PaddingNotOnes) {
                 if (options.findings_sink) |sink| try sink.emitExact(.fail, .entropy_padding_not_ones, entropy_start + br.padByteOffset(), "mixed Huffman pad bits before scan marker (T.81 F.1.2.3)");
@@ -441,7 +450,11 @@ pub fn decodeOneScan(
                 var probe = br;
                 probe.seekToMarker();
                 if (!probe.marker_seen and probe.byte_pos + 1 >= probe.data.len) {
-                    if (options.findings_sink) |sink| try sink.emitExact(.fail, .truncated_stream, entropy_start + br.data.len, "file ends after a progressive scan, with no marker");
+                    // The end of the data is not a byte of the input, so this
+                    // offset is not exact.
+                    if (options.findings_sink) |sink| try sink.emit(.fail, .truncated_stream, entropy_start + br.data.len, "file ends after a progressive scan, with no marker");
+                    // Tolerant decoding keeps the picture of the scans so far.
+                    if (options.lenient) return entropy_start + br.data.len;
                     return error.TruncatedStream;
                 }
             };
@@ -474,7 +487,10 @@ pub fn decodeOneScan(
     } else br.seekToMarker();
     if (!br.marker_seen) {
         dbg("[prog:scan_end] no marker after scan: byte_pos={d} bits_valid={d}\n", .{ br.byte_pos, br.bits_valid });
-        if (options.findings_sink) |sink| try sink.emitExact(.fail, .truncated_stream, entropy_start + br.data.len, "file ends after a progressive scan, with no marker");
+        // Not exact: the end of the data is not a byte of the input.
+        if (options.findings_sink) |sink| try sink.emit(.fail, .truncated_stream, entropy_start + br.data.len, "file ends after a progressive scan, with no marker");
+        // Tolerant decoding keeps the picture of the scans so far.
+        if (options.lenient) return entropy_start + br.data.len;
         return error.TruncatedStream;
     }
     if (br.marker_byte >= 0xd0 and br.marker_byte <= 0xd7) {

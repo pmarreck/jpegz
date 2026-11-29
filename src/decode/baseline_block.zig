@@ -205,8 +205,14 @@ pub fn decodeBlockCoefficients(
         const run: u8 = rs >> 4;
         const size: u8 = rs & 0x0F;
         // Size 0 with a run other than 0 or 15 is a symbol T.81 leaves
-        // undefined: table content, which stays 51.
-        if (size == 0) return fail("ac_bad_size", error.BackendError);
+        // undefined: table content, which stays 51, reported where the code
+        // is decoded (as validate's rulings G place 58 for a category past
+        // the bound). Tolerant decoding abandons the rest of the interval.
+        if (size == 0) {
+            try lenient.fault(.huffman_table_corrupt, br.markOffset(ac_mark), "AC symbol 0x{X:0>2} (run {d}, size 0) is undefined in sequential coding (T.81 F.1.2.2)", .{ rs, run });
+            if (lenient.abandon(br, out)) return;
+            return fail("ac_bad_size", error.BackendError);
+        }
         if (size > max_ac_size) {
             try lenient.fault(.dct_coefficient_overflow, br.markOffset(ac_mark),
                 "AC coefficient category {d} exceeds {d} for {d}-bit samples (T.81 F.1.2.2)", .{ size, max_ac_size, precision });

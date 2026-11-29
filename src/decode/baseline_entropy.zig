@@ -212,6 +212,12 @@ pub fn decodeScanEntropy(
                     try emitFinding(options, .fail, .extraneous_bytes_before_marker, base + skipped_from, detail);
                 }
                 if (br.marker_seen) break :recovered br.marker_byte;
+                // The data ends after the scan's last MCU, with no marker:
+                // the file is truncated. Keep the picture, as on a recovered
+                // truncation (later components stay zero). The end of the
+                // data is not a byte of the input, so the offset is not exact.
+                if (options.findings_sink) |s| try s.emit(.fail, .truncated_stream, data.len, "file ends after a sequential scan, with no marker");
+                return .{ .consumed = br.byte_pos, .truncated = true };
             }
             return fail("scan_entropy_boundary", error.BackendError);
         };

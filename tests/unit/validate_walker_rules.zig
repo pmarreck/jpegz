@@ -97,7 +97,8 @@ test "progressive ZRL past Se is 74, and a file ending in unread bytes is trunca
 		var hits: usize = 0;
 		for (sink.items()) |f| if (f.code == .truncated_stream) {
 			hits += 1;
-			try std.testing.expect(f.offset_is_exact and f.offset.? == data.len);
+			// data.len is not a byte of the input: not exact.
+			try std.testing.expect(!f.offset_is_exact and f.offset.? == data.len);
 		};
 		try std.testing.expectEqual(@as(usize, 1), hits);
 	}
