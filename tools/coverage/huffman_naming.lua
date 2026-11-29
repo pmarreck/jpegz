@@ -6,13 +6,18 @@
 -- FIXTURE; the changed byte is found by comparing with the original, the
 -- table holding it from a DHT walk of the original, and jpegz's report is
 -- classified:
---   exact      a "decoding stopped" finding names that table and that byte
+--   exact      a "decoding stopped" finding names that table, and every byte
+--              its repair names is one the profile changed
 --   table      it names that table, but another byte
+--   ambiguous  edits to several tables fit equally, the damaged one among
+--              them, and the finding says which is not determined
 --   other      it names another table (or lists tables without a repair)
 --   no-stop    rejected without a stop finding (sparse damage: each failing
 --              interval reports its own fault)
 --   accepted   jpegz calls the file valid (the byte may be unused by the data)
--- Prints one TSV row per fixture and a total. LuaJIT, no dependencies.
+-- Prints one TSV row per fixture and a total; NAMING_VERBOSE=1 also prints,
+-- on stderr, each case whose stop names another table or byte. LuaJIT, no
+-- dependencies.
 
 local cr, jpegz, master, rounds, profile = arg[1], arg[2], arg[3], tonumber(arg[4]), arg[5]
 assert(cr and jpegz and master and rounds and profile and arg[6], "usage: huffman_naming.lua CR JPEGZ MASTER ROUNDS PROFILE FIXTURE...")
@@ -59,10 +64,12 @@ local tables = function(d)
   return out
 end
 
-local classes = { "exact", "table", "other", "no-stop", "accepted" }
+local classes = { "exact", "table", "ambiguous", "other", "no-stop", "accepted" }
 local total = {}
 for _, c in ipairs(classes) do total[c] = 0 end
 local tmp = os.getenv("NAMING_CASE") or "huffman_naming_case.jpg"
+-- NAMING_VERBOSE=1 prints each case whose stop names another table or byte.
+local verbose = os.getenv("NAMING_VERBOSE") == "1"
 print("fixture\trounds\t" .. table.concat(classes, "\t"))
 for i = 6, #arg do
   local fixture = arg[i]
@@ -73,9 +80,13 @@ for i = 6, #arg do
   for round = 0, rounds - 1 do
     sh(table.concat({ quote(cr), "corrupt", profile, "--master", master, "--round", tostring(round), "-o", quote(tmp), quote(fixture), "2>/dev/null" }, " "))
     local d = slurp(tmp)
-    local changed
+    -- every changed byte (a swap changes two); `changed` is the first
+    local changed, is_changed = nil, {}
     for k = 1, math.min(#d, #orig) do
-      if d:byte(k) ~= orig:byte(k) then changed = k - 1; break end
+      if d:byte(k) ~= orig:byte(k) then
+        is_changed[k - 1] = true
+        changed = changed or k - 1
+      end
     end
     local hit
     for _, t in ipairs(tabs) do if changed and changed >= t.first and changed <= t.last then hit = t end end
@@ -92,14 +103,31 @@ for i = 6, #arg do
       else
         local cls, id = stop:match("canonical Huffman table (%u%u) (%d)")
         local name = hit and ((hit.class == 0 and "DC" or "AC") .. " " .. hit.id)
+        if stop:match("which one not determined") then
+          -- several tables listed: is the damaged one among them?
+          cls, id = nil, nil
+          for c, n in stop:gmatch("in (%u%u) (%d) %(bytes") do
+            if name == c .. " " .. n then cls, id = c, n end
+          end
+        end
         local byte = tonumber(stop:match("reading byte (%d+)"))
         local b1, b2 = stop:match("swapping bytes (%d+) and (%d+)")
-        if cls and name == cls .. " " .. id then
-          if byte == changed or tonumber(b1) == changed or tonumber(b2) == changed then class = "exact" else class = "table" end
+        if cls and name == cls .. " " .. id and stop:match("which one not determined") then
+          class = "ambiguous"
+        elseif cls and name == cls .. " " .. id then
+          -- exact: every byte the repair names is one the profile changed
+          local named = byte and { byte } or { tonumber(b1), tonumber(b2) }
+          local all = #named > 0
+          for _, n in ipairs(named) do all = all and is_changed[n] == true end
+          class = all and "exact" or "table"
         else
           class = "other"
         end
       end
+    end
+    if verbose and (class == "table" or class == "other" or class == "ambiguous") then
+      io.stderr:write(("%s round %d: %s; changed %s in %s\n  %s\n"):format(fixture, round, class, changed or "none",
+        hit and ((hit.class == 0 and "DC" or "AC") .. " " .. hit.id) or "no table", report:match("decoding stopped[^\n]*") or ""))
     end
     count[class] = count[class] + 1
     total[class] = total[class] + 1

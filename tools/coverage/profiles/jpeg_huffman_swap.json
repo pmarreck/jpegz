@@ -1,0 +1,6 @@
+{
+	"profile": 1,
+	"name": "jpeg_huffman_swap",
+	"description": "Two symbols of one Huffman table in a JPEG's main image (never its EXIF thumbnail) trade codes",
+	"root": { "use": "jpeg_huffman_table", "params": { "part": 2, "mode": 1 } }
+}

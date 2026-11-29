@@ -53,13 +53,25 @@ pub const Edit = union(enum) {
 
 pub const Repair = struct {
     table: Table,
-    /// The first edit found that passes.
+    /// The passing edit that decodes the most of the scan's intervals.
     edit: Edit,
-    /// For a set edit, every value that passes at the same byte (sorted).
+    /// For a set edit, every value at the same byte that passes and fits
+    /// the scan as well (sorted).
     values: [16]u8 = undefined,
     n_values: usize = 0,
-    /// Passing edits at other bytes (or other swaps).
+    /// Edits to other tables that fit the scan as well (the first found in
+    /// each): then which table is damaged is not determined.
+    ties: [7]Candidate = undefined,
+    n_ties: usize = 0,
+    /// Other passing edits that fit the scan as well and are not listed.
     elsewhere: usize = 0,
+    /// Passing edits that fit the scan worse.
+    weaker: usize = 0,
+    /// The scan's intervals that end in an RST, and how many of them
+    /// decode cleanly with the edit.
+    intervals: usize = 0,
+    fit: usize = 0,
+
     /// Failures among the latest intervals that called for the search.
     recent_failed: usize,
     /// Failing intervals every passing edit decodes cleanly, and the good
@@ -287,10 +299,66 @@ fn plausible(class: Class, v: u8, layout: *const Layout) bool {
     return size <= layout.precision + 2;
 }
 
+/// An edit to one table.
+pub const Candidate = struct { table: Table, edit: Edit };
+
+/// Applies `c` to `books`, or with `undo` reverts it.
+fn apply(books: *Books, c: Candidate, undo: bool) void {
+    const book = &books[@intFromEnum(c.table.class)][c.table.id];
+    switch (c.edit) {
+        .set => |e| book.symbols[e.index] = if (undo) e.from else e.to,
+        .swap => |e| std.mem.swap(u8, &book.symbols[e.index[0]], &book.symbols[e.index[1]]),
+    }
+}
+
+fn isRst(b: u8) bool {
+    return b >= 0xD0 and b <= 0xD7;
+}
+
+/// The scan's intervals that end in an RST, walking its data from
+/// `scan_at`. Its last interval, which may hold fewer MCUs, is not counted.
+fn scanIntervals(data: []const u8, scan_at: usize) usize {
+    var n: usize = 0;
+    var start = scan_at;
+    while (true) {
+        const m = markerAt(data, start);
+        if (m + 1 >= data.len or !isRst(data[m + 1])) return n;
+        n += 1;
+        start = m + 2;
+    }
+}
+
+/// How many of those intervals do not decode cleanly with `books`;
+/// counting stops past `limit`.
+fn scanMisses(data: []const u8, scan_at: usize, layout: *const Layout, books: *const Books, limit: usize) usize {
+    var misses: usize = 0;
+    var start = scan_at;
+    while (misses <= limit) {
+        const m = markerAt(data, start);
+        if (m + 1 >= data.len or !isRst(data[m + 1])) break;
+        if (!clean(data, start, layout, books, null)) misses += 1;
+        start = m + 2;
+    }
+    return misses;
+}
+
 /// Search for one edit (a symbol set to another value, or two symbols
 /// swapped) to one table the scan reads that makes every interval at
 /// `failing` decode cleanly and keeps those at `good` clean. `scan_at` is
-/// the scan's file offset (tables are the latest defined before it).
+/// where the scan's entropy data starts (tables are the latest defined
+/// before it).
+///
+/// Passing the samples is not enough to name the edit: with short
+/// intervals, an edit to another table can put the decoder back in step
+/// by chance (a swap of two DC categories was once matched by a swap of
+/// two AC codes). The true repair restores the table the encoder used, so
+/// it decodes every interval of the scan the damage left alone and every
+/// one it broke. Each passing edit is therefore tried on all the scan's
+/// intervals that end in an RST, and the one that decodes the most is
+/// named; on a tie, a single-byte edit before a swap, then the first found.
+/// Even that can tie across tables: a swap of DC categories 3 and 4 and one
+/// of AC codes 0x01 and 0x02 both leave a valid file. Then the edits to the
+/// other tables are listed too, and the table is not determined.
 pub fn search(data: []const u8, scan_at: usize, layout: Layout, failing: []const u64, good: []const u64, recent_failed: usize) ?Repair {
     if (failing.len == 0) return null;
     var books: Books = .{ .{ .{}, .{}, .{}, .{} }, .{ .{}, .{}, .{}, .{} } };
@@ -305,7 +373,8 @@ pub fn search(data: []const u8, scan_at: usize, layout: Layout, failing: []const
     // The entries the first failing interval reads before its fault.
     var rec: Recorder = .{};
     if (clean(data, @intCast(failing[0]), &layout, &books, &rec)) return null;
-    var found: ?Repair = null;
+    var rank: Ranking = .{};
+    // One symbol set to another value.
     for (rec.list[0..rec.n]) |c| {
         const book = &books[@intFromEnum(c.class)][c.id];
         const was = book.symbols[c.index];
@@ -313,45 +382,86 @@ pub fn search(data: []const u8, scan_at: usize, layout: Layout, failing: []const
             const to: u8 = @intCast(v);
             if (to == was or !plausible(c.class, to, &layout)) continue;
             book.symbols[c.index] = to;
-            if (allClean(data, &layout, &books, failing, good)) {
-                if (found == null) found = .{
-                    .table = .{ .class = c.class, .id = c.id },
-                    .edit = .{ .set = .{ .at = book.sym_at + c.index, .index = c.index, .from = was, .to = to } },
-                    .recent_failed = recent_failed,
-                    .sampled = failing.len,
-                    .kept = good.len,
-                };
-                const f = &found.?;
-                if (f.edit.set.at == book.sym_at + c.index and f.table.class == c.class and f.table.id == c.id) {
-                    if (f.n_values < f.values.len) {
-                        f.values[f.n_values] = to;
-                        f.n_values += 1;
-                    }
-                } else f.elsewhere += 1;
-            }
+            if (allClean(data, &layout, &books, failing, good)) rank.offer(.{
+                .table = .{ .class = c.class, .id = c.id },
+                .edit = .{ .set = .{ .at = book.sym_at + c.index, .index = c.index, .from = was, .to = to } },
+            }, scanMisses(data, scan_at, &layout, &books, rank.best_misses));
         }
         book.symbols[c.index] = was;
     }
-    if (found == null) {
-        // Two symbols of one table swapped.
-        for (rec.list[0..rec.n], 0..) |a, i| for (rec.list[i + 1 .. rec.n]) |b| {
-            if (a.class != b.class or a.id != b.id) continue;
-            const book = &books[@intFromEnum(a.class)][a.id];
-            std.mem.swap(u8, &book.symbols[a.index], &book.symbols[b.index]);
-            if (book.symbols[a.index] != book.symbols[b.index] and allClean(data, &layout, &books, failing, good)) {
-                if (found) |*f| f.elsewhere += 1 else found = .{
-                    .table = .{ .class = a.class, .id = a.id },
-                    .edit = .{ .swap = .{ .at = .{ book.sym_at + a.index, book.sym_at + b.index }, .index = .{ a.index, b.index }, .value = .{ book.symbols[b.index], book.symbols[a.index] } } },
-                    .recent_failed = recent_failed,
-                    .sampled = failing.len,
-                    .kept = good.len,
-                };
-            }
-            std.mem.swap(u8, &book.symbols[a.index], &book.symbols[b.index]);
-        };
+    // Two symbols of one table swapped. One is an entry the failing
+    // interval read; the other can be any entry of that table, since its
+    // code need not come up before the fault.
+    for (rec.list[0..rec.n]) |a| {
+        const book = &books[@intFromEnum(a.class)][a.id];
+        for (0..book.total) |j| {
+            if (j == a.index or book.symbols[j] == book.symbols[a.index]) continue;
+            // Two read entries are tried once, from the lower index.
+            if (j < a.index and rec.seen[@intFromEnum(a.class)][a.id][j]) continue;
+            const lo = @min(j, a.index);
+            const hi = @max(j, a.index);
+            std.mem.swap(u8, &book.symbols[lo], &book.symbols[hi]);
+            if (allClean(data, &layout, &books, failing, good)) rank.offer(.{
+                .table = .{ .class = a.class, .id = a.id },
+                // The values the file holds at the two bytes.
+                .edit = .{ .swap = .{ .at = .{ book.sym_at + lo, book.sym_at + hi }, .index = .{ lo, hi }, .value = .{ book.symbols[hi], book.symbols[lo] } } },
+            }, scanMisses(data, scan_at, &layout, &books, rank.best_misses));
+            std.mem.swap(u8, &book.symbols[lo], &book.symbols[hi]);
+        }
     }
-    return found;
+    var r = rank.repair orelse return null;
+    r.recent_failed = recent_failed;
+    r.sampled = failing.len;
+    r.kept = good.len;
+    r.intervals = scanIntervals(data, scan_at);
+    r.fit = r.intervals -| rank.best_misses;
+    std.mem.sort(u8, r.values[0..r.n_values], {}, std.sort.asc(u8));
+    return r;
 }
+
+/// The passing edits ranked as they are found, by the scan's intervals
+/// each fails to decode: the best so far, the edits that tie it, and a
+/// count of the worse. A later edit replaces the best only by fitting
+/// better, so set edits (all tried first) win ties over swaps.
+const Ranking = struct {
+    repair: ?Repair = null,
+    best_misses: usize = std.math.maxInt(usize),
+
+    fn offer(self: *Ranking, c: Candidate, misses: usize) void {
+        if (misses > self.best_misses) {
+            self.repair.?.weaker += 1;
+            return;
+        }
+        if (misses < self.best_misses) {
+            // Everything that tied the old best now fits worse.
+            var weaker: usize = 0;
+            if (self.repair) |old| weaker = old.weaker + @max(old.n_values, 1) + old.n_ties + old.elsewhere;
+            self.repair = .{ .table = c.table, .edit = c.edit, .weaker = weaker, .recent_failed = 0, .sampled = 0, .kept = 0 };
+            self.best_misses = misses;
+            if (c.edit == .set) {
+                self.repair.?.values[0] = c.edit.set.to;
+                self.repair.?.n_values = 1;
+            }
+            return;
+        }
+        const r = &self.repair.?;
+        // A value at the named byte that fits as well is listed with it.
+        if (c.edit == .set and r.edit == .set and c.edit.set.at == r.edit.set.at) {
+            if (r.n_values < r.values.len) {
+                r.values[r.n_values] = c.edit.set.to;
+                r.n_values += 1;
+            } else r.elsewhere += 1;
+            return;
+        }
+        // The first edit to each other table is listed; the rest counted.
+        var listed = c.table.class == r.table.class and c.table.id == r.table.id;
+        for (r.ties[0..r.n_ties]) |t| listed = listed or (t.table.class == c.table.class and t.table.id == c.table.id);
+        if (!listed and r.n_ties < r.ties.len) {
+            r.ties[r.n_ties] = c;
+            r.n_ties += 1;
+        } else r.elsewhere += 1;
+    }
+};
 
 test "tableRange finds the latest definition before the scan" {
     // SOI, DHT (AC 0: one code), DHT (AC 0 again, two codes), SOS.

@@ -32,3 +32,18 @@ table, and `djpeg` decodes it without warnings.
 | Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
 |---|---|---|---|---|
 | `huffman_restart_64x64_rgb_lossless_p1_rst1.jpg` | `-lossless 1 -restart 1` | 64 | 8898 | `3ce86ff67a2eb4c5d25f74bee5363fa5bb79dd0ff8ef86d119b9be09a6b6767f` |
+
+The noise fixture (2026-11-29) has restart intervals of more than 1 KiB, so
+16 of them span the 16 KiB after which persistent failures stop a scan
+without a repair: the case where the repair search must still run first.
+Command: `cjpeg -quality 100 -sample 1x1 -restart 1` (4:4:4, a restart
+every MCU row, so 18 intervals of 1299 to 1334 bytes), same encoder, from a
+40x144 binary PPM (maxval 255) of pseudorandom samples: in raster order R,
+G, B, each sample is floor(s / 65536) mod 256 for the next s of
+s = (1103515245 s + 12345) mod 2^31, starting from s = 1 (PPM SHA-256
+`c62f93929d164c3f10e4c8a8162b1bee1a8b8ca81d8d82b9e5503a1160f1f53e`).
+`djpeg` decodes it without warnings.
+
+| Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
+|---|---|---|---|---|
+| `huffman_restart_40x144_rgb444_q100_noise.jpg` | `-quality 100 -sample 1x1 -restart 1` | 18 | 24313 | `090a32ed02b05712bb07bd1abc7c4d77295d24bb32d4c49575b3c24d2040fdb0` |

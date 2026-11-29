@@ -91,22 +91,25 @@ test "damage to an AC table: the repair search names the table, the byte and the
     for (sink.items()) |f| overflows += @intFromBool(f.code == .dct_coefficient_overflow);
     try std.testing.expectEqual(@as(usize, 16), overflows); // then the scan stops
     var buf: [512]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
+    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; with it, 63 of the scan's 63 intervals that end in an RST decode cleanly; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
     const f = (try stopFinding(sink.items())) orelse return error.TestExpectedStopFinding;
     try std.testing.expectEqual(@as(?u64, e.at), f.offset);
     try std.testing.expectEqualStrings(want, f.detail.?);
 }
 
 test "damage to a DC table is told apart from the AC table where its faults surface" {
-    // The luma DC table's category-3 symbol becomes 4: each such
-    // difference reads a bit too many, and the decoder, out of step, mostly
-    // faults later on AC codes. The search still names DC 0 and the byte,
-    // with every value that fits (the true one, 0x03, among them), in the
-    // tolerant decode and in validation alike.
+    // The luma DC table's category-3 symbol becomes 1: each such
+    // difference reads two bits too few, and the decoder, out of step,
+    // mostly faults later on AC codes. Dozens of edits decode the sampled
+    // failing intervals; only one byte's edit decodes the whole scan, and
+    // the search names DC 0 and that byte, with every value that fits (the
+    // true one, 0x03, among them), in the tolerant decode and in validation
+    // alike. (Category 3 read as 4 is not attributable: an AC edit also
+    // leaves a valid file; see the next test.)
     const allocator = std.testing.allocator;
     const fixture = @embedFile("fixtures/baseline_128x128_dri4.jpg");
     const e = entry(fixture, 0x00, 0x03, 1);
-    const data = try dupeWith(allocator, fixture, e.at, 0x04);
+    const data = try dupeWith(allocator, fixture, e.at, 0x01);
     defer allocator.free(data);
     var sink = jpegz.FindingsSink.init(allocator);
     defer sink.deinit();
@@ -124,8 +127,10 @@ test "damage to a DC table is told apart from the AC table where its faults surf
         try std.testing.expectEqual(@as(?u64, e.at), f.offset);
         try std.testing.expect(std.mem.indexOf(u8, d, names) != null);
         const at = std.mem.indexOf(u8, d, reads).? + reads.len;
-        const values = d[at..std.mem.indexOfPos(u8, d, at, " instead of 0x04;").?];
+        const values = d[at..std.mem.indexOfPos(u8, d, at, " instead of 0x01;").?];
         try std.testing.expect(std.mem.indexOf(u8, values, "0x03") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, "; with it, 63 of the scan's 63 intervals that end in an RST decode cleanly; damage to that table hypothesized (") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, " other passing edits fit fewer)") != null);
         // The faults themselves surfaced while an AC table was read.
         const surfaced = d[std.mem.indexOf(u8, d, "; faults surfaced while reading ").?..];
         try std.testing.expect(std.mem.indexOf(u8, surfaced, " AC 0: ") != null);
@@ -153,6 +158,81 @@ test "two swapped AC symbols: validation names the table and a swapped byte" {
     try std.testing.expect(f.offset.? == eob.at or f.offset.? == one.at);
 }
 
+test "repairs to two tables that both leave a valid file: both are named, neither is claimed" {
+    // In this smooth picture, damage to DC 0's category 3 can be undone by
+    // trading AC 0's codes for 0x01 and 0x02 instead: every interval then
+    // decodes, and jpegz and libjpeg-turbo accept the file (to other
+    // pixels). The bytes cannot tell which table is damaged, and the
+    // finding says so. Cases: corruption-reader jpeg_huffman_swap (master
+    // 0x6a7065677a) rounds 108 (categories 3 and 6 trade codes) and 152 (3
+    // and 4), and category 3 read as 4. The search used to name AC 0 alone
+    // in the first two (in round 108 it never tried the true swap, since
+    // one of its entries is not read before the first fault) and DC 0
+    // alone in the third.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/baseline_128x128_dri4.jpg");
+    const three = entry(fixture, 0x00, 3, 1);
+    const c = entry(fixture, 0x10, 0x01, 1);
+    const d = entry(fixture, 0x10, 0x02, 1);
+    const Case = struct { other: u8, swap: bool };
+    for ([_]Case{ .{ .other = 6, .swap = true }, .{ .other = 4, .swap = true }, .{ .other = 4, .swap = false } }) |case| {
+        errdefer std.debug.print("category 3 and {d}, swap {}\n", .{ case.other, case.swap });
+        const b = entry(fixture, 0x00, case.other, 1);
+        const data = try allocator.dupe(u8, fixture);
+        defer allocator.free(data);
+        if (case.swap) std.mem.swap(u8, &data[three.at], &data[b.at]) else data[three.at] = case.other;
+        var report = try jpegz.validate(allocator, data);
+        defer report.deinit(allocator);
+        try std.testing.expect(!report.isValid());
+        const f = (try stopFinding(report.findings.items)) orelse return error.TestExpectedStopFinding;
+        errdefer std.debug.print("{s}\n", .{f.detail.?});
+        var buf: [256]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, "edits to 2 different canonical Huffman tables each make the ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, ", and 63 of the scan's 63 intervals that end in an RST: ") != null);
+        const dc = if (case.swap)
+            try std.fmt.bufPrint(&buf, "in DC 0 (bytes {d} to {d}), swapping bytes {d} and {d} (symbols {d} and {d}, 0x{X:0>2} and 0x03)", .{ three.begin, three.end, three.at, b.at, three.index, b.index, case.other })
+        else
+            try std.fmt.bufPrint(&buf, "in DC 0 (bytes {d} to {d}), reading byte {d} (symbol {d}) as 0x03 or 0x07 instead of 0x04", .{ three.begin, three.end, three.at, three.index });
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, dc) != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, try std.fmt.bufPrint(&buf, "in AC 0 (bytes {d} to {d}), swapping bytes {d} and {d} (symbols {d} and {d}, 0x01 and 0x02)", .{ c.begin, c.end, c.at, d.at, c.index, d.index })) != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, "; damage to one of those tables hypothesized, which one not determined") != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.detail.?, "damage to that table") == null);
+        // The control: the AC repair applied gives a valid file.
+        std.mem.swap(u8, &data[c.at], &data[d.at]);
+        var other = try jpegz.validate(allocator, data);
+        defer other.deinit(allocator);
+        try std.testing.expect(other.isValid());
+    }
+}
+
+test "large intervals: the repair search runs before failures that persist stop the scan" {
+    // Intervals of 1.3 KiB: by the 16th, when enough have failed to call
+    // for the search, the failures also span the 16 KiB after which they
+    // stop a scan without a repair. That stop used to win, so the search
+    // never ran on images with large intervals; it now runs first. DC 0's
+    // category-7 symbol becomes 0.
+    const allocator = std.testing.allocator;
+    const fixture = @embedFile("fixtures/huffman_restart_40x144_rgb444_q100_noise.jpg");
+    // The premise: the first 16 intervals span at least 16 KiB.
+    var rst: [17]usize = undefined;
+    var n: usize = 0;
+    for (0..fixture.len - 1) |i| if (n < rst.len and fixture[i] == 0xff and fixture[i + 1] >= 0xd0 and fixture[i + 1] <= 0xd7) {
+        rst[n] = i;
+        n += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 17), n);
+    try std.testing.expect(rst[15] - rst[0] >= 15 * 1024);
+    const e = entry(fixture, 0x00, 0x07, 1);
+    const data = try dupeWith(allocator, fixture, e.at, 0x00);
+    defer allocator.free(data);
+    var report = try jpegz.validate(allocator, data);
+    defer report.deinit(allocator);
+    var buf: [640]u8 = undefined;
+    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 15 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table DC 0 (bytes {d} to {d}) makes the 15 sampled failing intervals decode cleanly and keeps the 1 sampled good interval clean: reading byte {d} (symbol {d}) as 0x07 instead of 0x00; with it, 17 of the scan's 17 intervals that end in an RST decode cleanly; damage to that table hypothesized; faults surfaced while reading AC 0: 4, AC 1: 6", .{ e.begin, e.end, e.at, e.index });
+    const f = (try stopFinding(report.findings.items)) orelse return error.TestExpectedStopFinding;
+    try std.testing.expectEqualStrings(want, f.detail.?);
+}
+
 test "a progressive scan's damaged table is named and its refinements are not judged" {
     // The first luma AC scan (Y 1..5, 64 one-block intervals) reads AC
     // table 0, defined just before it; its EOB symbol becomes 0x0B. Both
@@ -166,7 +246,7 @@ test "a progressive scan's damaged table is named and its refinements are not ju
     defer sink.deinit();
     try decodeFindings(allocator, data, &sink);
     var buf: [512]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
+    const want = try std.fmt.bufPrint(&buf, "decoding stopped: 16 of the last 16 restart intervals did not decode correctly, and one edit to canonical Huffman table AC 0 (bytes {d} to {d}) makes the 16 sampled failing intervals decode cleanly: reading byte {d} (symbol {d}) as 0x00 instead of 0x0B; with it, 63 of the scan's 63 intervals that end in an RST decode cleanly; damage to that table hypothesized; faults surfaced while reading AC 0: 16", .{ e.begin, e.end, e.at, e.index });
     const f = (try stopFinding(sink.items())) orelse return error.TestExpectedStopFinding;
     try std.testing.expectEqualStrings(want, f.detail.?);
     var overflows: usize = 0;

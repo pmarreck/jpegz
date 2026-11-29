@@ -93,15 +93,24 @@ pub const SectionWatch = struct {
         // Keep the shortest window of the latest intervals that still holds
         // window_len of them and persist_bytes of data.
         while (self.count > window_len and self.total_bytes - self.bytes[self.head] >= persist_bytes) self.drop();
-        if (self.count >= window_len and self.total_bytes >= persist_bytes and self.count_failed * 4 > self.count * 3) {
-            self.stopped = true;
-            return .persistent;
-        }
+        // The search comes first: with intervals of 1 KiB or more, the
+        // failures persist by the time a window of them can call for it,
+        // and a repair that names the damage beats a list of suspects.
         if (!self.searched and self.recentFailures() >= fail_threshold) {
             self.searched = true;
             return .suspect;
         }
+        if (self.persists()) {
+            self.stopped = true;
+            return .persistent;
+        }
         return .none;
+    }
+
+    /// More than 75% of at least window_len intervals spanning at least
+    /// persist_bytes failed.
+    fn persists(self: *const SectionWatch) bool {
+        return self.count >= window_len and self.total_bytes >= persist_bytes and self.count_failed * 4 > self.count * 3;
     }
 
     /// At a restart boundary of a tolerant walk: record the interval that
@@ -113,12 +122,18 @@ pub const SectionWatch = struct {
         if (self.stopped) return false;
         switch (self.endInterval(failed, start, end)) {
             .none => return false,
-            .suspect => {
-                const l = layout orelse return false;
-                var fb: [16]u64 = undefined;
-                var gb: [3]u64 = undefined;
-                const r = repair_mod.search(data, scan_at, l.*, self.samples(true, &fb), self.samples(false, &gb), self.recentFailures()) orelse return false;
-                try self.reportRepair(sink, r, data, scan_at);
+            .suspect => repaired: {
+                if (layout) |l| {
+                    var fb: [16]u64 = undefined;
+                    var gb: [3]u64 = undefined;
+                    if (repair_mod.search(data, scan_at, l.*, self.samples(true, &fb), self.samples(false, &gb), self.recentFailures())) |r| {
+                        try self.reportRepair(sink, r, data, scan_at);
+                        break :repaired;
+                    }
+                }
+                // No repair: failures that already persist stop the scan.
+                if (!self.persists()) return false;
+                try self.reportPersistent(sink, data, scan_at);
             },
             .persistent => try self.reportPersistent(sink, data, scan_at),
         }
@@ -159,28 +174,62 @@ pub const SectionWatch = struct {
     /// the edited byte.
     pub fn reportRepair(self: *const SectionWatch, sink: ?*FindingsSink, r: repair_mod.Repair, data: []const u8, scan_at: usize) !void {
         const s = sink orelse return;
-        var buf: [512]u8 = undefined;
+        var buf: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const range = repair_mod.tableRange(data, scan_at, r.table).?;
-        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly", .{ r.recent_failed, window_len, name(r.table.class), r.table.id, range[0], range[1], r.sampled }) catch {};
-        if (r.kept > 0) w.print(" and keeps the {d} sampled good interval{s} clean", .{ r.kept, if (r.kept == 1) "" else "s" }) catch {};
-        w.writeAll(": ") catch {};
-        switch (r.edit) {
-            .set => |e| {
-                w.print("reading byte {d} (symbol {d}) as ", .{ e.at, e.index }) catch {};
-                for (r.values[0..r.n_values], 0..) |v, i| w.print("{s}0x{X:0>2}", .{ if (i == 0) "" else " or ", v }) catch {};
-                w.print(" instead of 0x{X:0>2}", .{e.from}) catch {};
-            },
-            .swap => |e| w.print("swapping bytes {d} and {d} (symbols {d} and {d}, 0x{X:0>2} and 0x{X:0>2})", .{ e.at[0], e.at[1], e.index[0], e.index[1], e.value[0], e.value[1] }) catch {},
+        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and ", .{ r.recent_failed, window_len }) catch {};
+        if (r.n_ties == 0) {
+            w.print("one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly", .{ name(r.table.class), r.table.id, range[0], range[1], r.sampled }) catch {};
+            if (r.kept > 0) w.print(" and keeps the {d} sampled good interval{s} clean", .{ r.kept, if (r.kept == 1) "" else "s" }) catch {};
+            w.writeAll(": ") catch {};
+            writeEdit(&w, r.edit, r.values[0..r.n_values]);
+            w.print("; with it, {d} of the scan's {d} intervals that end in an RST decode cleanly; damage to that table hypothesized", .{ r.fit, r.intervals }) catch {};
+        } else {
+            // Edits to different tables fit equally: name each, claim none.
+            w.print("edits to {d} different canonical Huffman tables each make the {d} sampled failing intervals decode cleanly", .{ r.n_ties + 1, r.sampled }) catch {};
+            if (r.kept > 0) w.print(" and keep the {d} sampled good interval{s} clean", .{ r.kept, if (r.kept == 1) "" else "s" }) catch {};
+            w.print(", and {d} of the scan's {d} intervals that end in an RST: ", .{ r.fit, r.intervals }) catch {};
+            w.print("in {s} {d} (bytes {d} to {d}), ", .{ name(r.table.class), r.table.id, range[0], range[1] }) catch {};
+            writeEdit(&w, r.edit, r.values[0..r.n_values]);
+            for (r.ties[0..r.n_ties]) |t| {
+                const tr = repair_mod.tableRange(data, scan_at, t.table).?;
+                w.print("; or in {s} {d} (bytes {d} to {d}), ", .{ name(t.table.class), t.table.id, tr[0], tr[1] }) catch {};
+                writeEdit(&w, t.edit, switch (t.edit) {
+                    .set => |e| &.{e.to},
+                    .swap => &.{},
+                });
+            }
+            w.writeAll("; damage to one of those tables hypothesized, which one not determined") catch {};
         }
-        w.writeAll("; damage to that table hypothesized") catch {};
-        if (r.elsewhere > 0) w.print(" ({d} other passing edit{s} elsewhere)", .{ r.elsewhere, if (r.elsewhere == 1) "" else "s" }) catch {};
+        // Other edits that pass the samples, by how well they fit the scan.
+        if (r.elsewhere + r.weaker > 0) {
+            var sep: []const u8 = " (";
+            if (r.elsewhere > 0) {
+                w.print("{s}{d} other passing edit{s} as many", .{ sep, r.elsewhere, if (r.elsewhere == 1) " fits" else "s fit" }) catch {};
+                sep = "; ";
+            }
+            if (r.weaker > 0) w.print("{s}{d} other passing edit{s} fewer", .{ sep, r.weaker, if (r.weaker == 1) " fits" else "s fit" }) catch {};
+            w.writeAll(")") catch {};
+        }
         self.faultsRead(&w);
         const at = switch (r.edit) {
             .set => |e| e.at,
             .swap => |e| e.at[0],
         };
         try s.emit(.fail, .huffman_table_corrupt, @intCast(at), w.buffered());
+    }
+
+    /// One edit, e.g. "reading byte 234 (symbol 3) as 0x00 instead of 0x0B";
+    /// `values` lists every value a set edit fits with.
+    fn writeEdit(w: *std.Io.Writer, edit: repair_mod.Edit, values: []const u8) void {
+        switch (edit) {
+            .set => |e| {
+                w.print("reading byte {d} (symbol {d}) as ", .{ e.at, e.index }) catch {};
+                for (values, 0..) |v, i| w.print("{s}0x{X:0>2}", .{ if (i == 0) "" else " or ", v }) catch {};
+                w.print(" instead of 0x{X:0>2}", .{e.from}) catch {};
+            },
+            .swap => |e| w.print("swapping bytes {d} and {d} (symbols {d} and {d}, 0x{X:0>2} and 0x{X:0>2})", .{ e.at[0], e.at[1], e.index[0], e.index[1], e.value[0], e.value[1] }) catch {},
+        }
     }
 
     /// The finding when failures persisted with no repair: FAIL 51, not

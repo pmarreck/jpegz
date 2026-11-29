@@ -2,8 +2,11 @@
 ;; locate walks the segments from SOI, steps over every other segment by its
 ;; length (so an EXIF thumbnail inside APP1 is never parsed) and over each
 ;; scan's entropy-coded data, collects every table of every DHT segment, picks
-;; one, and emits its 16 count bytes or its symbols. mutate changes `bytes`
-;; distinct bytes of that region, each to one of the other 255 values.
+;; one, and emits its 16 count bytes or its symbols. mutate, by `mode`:
+;; 0 changes `bytes` distinct bytes of that region, each to one of the other
+;; 255 values; 1 swaps two bytes of it that hold different values (with
+;; part=2, two symbols trade codes); 2 changes its first byte (with part=2,
+;; the symbol of the table's shortest code, the one its scans use most).
 (module
   (import "cr" "read" (func $read (param i64 i32 i32) (result i32)))
   (import "cr" "random_below" (func $below (param i64) (result i64)))
@@ -15,12 +18,14 @@
     "name=jpeg_huffman_table\n"
     "description=Noise in one Huffman table of a JPEG's main image (never its EXIF thumbnail): its counts or its symbols\n"
     "param.bytes=1\n"
-    "param.part=0\n")
-  ;; Memory: 0 one-byte reads, 8 a replacement byte, 16 and 32 parameter
+    "param.part=0\n"
+    "param.mode=0\n")
+  ;; Memory: 0 one-byte reads, 8 a replacement byte, 16, 32 and 48 parameter
   ;; names, 64 a table head (class/id and 16 counts), 1024 the table list
   ;; (start and symbol count, 8 bytes each, up to 256 tables), 8192 a scan buffer.
   (data (i32.const 16) "bytes")
   (data (i32.const 32) "part")
+  (data (i32.const 48) "mode")
   (global $max_tables i32 (i32.const 256))
 
   ;; the byte at $at, or -1 at or past the end
@@ -135,10 +140,65 @@
         (call $emit (i64.add (local.get $t) (i64.const 17)) (local.get $sum))))
     (i32.const 0))
 
-  ;; Selection sampling: position i is chosen with probability need/(len - i),
-  ;; so exactly `bytes` distinct positions come out, in order.
   (func (export "mutate") (param $len i64) (result i32)
-    (local $need i64) (local $i i64) (local $b i32)
+    (local $mode i64)
+    (local.set $mode (call $param (i32.const 48) (i32.const 4)))
+    (if (i64.eq (local.get $mode) (i64.const 1)) (then (return (call $swap (local.get $len)))))
+    (if (i64.eq (local.get $mode) (i64.const 2)) (then (return (call $first (local.get $len)))))
+    (if (i64.ne (local.get $mode) (i64.const 0)) (then (return (i32.const 2))))
+    (call $sample (local.get $len)))
+
+  ;; the byte at $at as one of the other 255 values, in the replacement slot
+  (func $other (param $at i64)
+    (i32.store8 (i32.const 8)
+      (i32.xor (call $byte (local.get $at)) (i32.wrap_i64 (i64.add (i64.const 1) (call $below (i64.const 255)))))))
+
+  ;; mode 2: the first byte becomes another value
+  (func $first (param $len i64) (result i32)
+    (if (i64.eqz (local.get $len)) (then (return (i32.const 0))))
+    (call $other (i64.const 0))
+    (call $replace (i64.const 0) (i32.const 8) (i32.const 1))
+    (i32.const 0))
+
+  ;; mode 1: a random byte, and a random one of the bytes holding another
+  ;; value, trade places; a region of one repeated value has nothing to swap
+  (func $swap (param $len i64) (result i32)
+    (local $i i64) (local $j i64) (local $p i64) (local $n i64) (local $k i64)
+    (local $vi i32) (local $lo i64) (local $hi i64) (local $vlo i32) (local $vhi i32)
+    (if (i64.lt_u (local.get $len) (i64.const 2)) (then (return (i32.const 0))))
+    (local.set $i (call $below (local.get $len)))
+    (local.set $vi (call $byte (local.get $i)))
+    (block $counted (loop $count
+      (br_if $counted (i64.ge_u (local.get $p) (local.get $len)))
+      (if (i32.ne (call $byte (local.get $p)) (local.get $vi))
+        (then (local.set $n (i64.add (local.get $n) (i64.const 1)))))
+      (local.set $p (i64.add (local.get $p) (i64.const 1)))
+      (br $count)))
+    (if (i64.eqz (local.get $n)) (then (return (i32.const 0))))
+    (local.set $k (call $below (local.get $n)))
+    (local.set $p (i64.const 0))
+    (block $found (loop $find
+      (if (i32.ne (call $byte (local.get $p)) (local.get $vi))
+        (then
+          (if (i64.eqz (local.get $k)) (then (local.set $j (local.get $p)) (br $found)))
+          (local.set $k (i64.sub (local.get $k) (i64.const 1)))))
+      (local.set $p (i64.add (local.get $p) (i64.const 1)))
+      (br $find)))
+    (if (i64.lt_u (local.get $i) (local.get $j))
+      (then (local.set $lo (local.get $i)) (local.set $hi (local.get $j)))
+      (else (local.set $lo (local.get $j)) (local.set $hi (local.get $i))))
+    (local.set $vlo (call $byte (local.get $lo)))
+    (local.set $vhi (call $byte (local.get $hi)))
+    (i32.store8 (i32.const 8) (local.get $vhi))
+    (call $replace (local.get $lo) (i32.const 8) (i32.const 1))
+    (i32.store8 (i32.const 8) (local.get $vlo))
+    (call $replace (local.get $hi) (i32.const 8) (i32.const 1))
+    (i32.const 0))
+
+  ;; mode 0, selection sampling: position i is chosen with probability
+  ;; need/(len - i), so exactly `bytes` distinct positions come out, in order.
+  (func $sample (param $len i64) (result i32)
+    (local $need i64) (local $i i64)
     (local.set $need (call $param (i32.const 16) (i32.const 5)))
     (if (i64.lt_s (local.get $need) (i64.const 1)) (then (return (i32.const 1))))
     (if (i64.gt_u (local.get $need) (local.get $len)) (then (local.set $need (local.get $len))))
@@ -146,9 +206,7 @@
       (br_if $done (i64.eqz (local.get $need)))
       (if (i64.lt_u (call $below (i64.sub (local.get $len) (local.get $i))) (local.get $need))
         (then
-          (local.set $b (call $byte (local.get $i)))
-          (i32.store8 (i32.const 8)
-            (i32.xor (local.get $b) (i32.wrap_i64 (i64.add (i64.const 1) (call $below (i64.const 255))))))
+          (call $other (local.get $i))
           (call $replace (local.get $i) (i32.const 8) (i32.const 1))
           (local.set $need (i64.sub (local.get $need) (i64.const 1)))))
       (local.set $i (i64.add (local.get $i) (i64.const 1)))

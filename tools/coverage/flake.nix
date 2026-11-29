@@ -9,7 +9,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     corruption-reader = {
-      url = "git+ssh://git@github.com/pmarreck/corruption_reader?rev=ac7a80bb05b1c6c739fa2ffd0a9962b93c9a6f48";
+      url = "git+ssh://git@github.com/pmarreck/corruption_reader?rev=9fd3fd07c522f781a593f123679dae10b3abfc89";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

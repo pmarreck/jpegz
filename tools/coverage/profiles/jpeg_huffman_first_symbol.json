@@ -1,0 +1,6 @@
+{
+	"profile": 1,
+	"name": "jpeg_huffman_first_symbol",
+	"description": "The symbol of the shortest code in one Huffman table of a JPEG's main image (never its EXIF thumbnail) becomes another value",
+	"root": { "use": "jpeg_huffman_table", "params": { "part": 2, "mode": 2 } }
+}
