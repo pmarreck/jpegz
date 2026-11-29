@@ -1,5 +1,8 @@
-//! Brotli for libjxlz, which reads Brotli-compressed JXL container
-//! metadata (and whose validator exports reach the encoder too). With
+//! Brotli's decoder for libjxlz, which reads Brotli-compressed JXL
+//! container metadata. jpegz never compresses: libjxlz keeps its encoder
+//! out of a Zig consumer that imports it only to validate and decode (its
+//! doc/capi_symbol_surface.md, proved there by a probe linked with the
+//! decoder libraries only), so the encoder is neither built nor linked. With
 //! `-Dbrotli-src=PATH` or BROTLI_SRC, the pinned source is compiled with
 //! Zig's clang, as charls is, so every target links the same static Brotli;
 //! the flake always passes it. Without it, BROTLI_INCLUDE_DIR /
@@ -25,7 +28,7 @@ pub fn configure(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     const src_path: ?[]const u8 = b.option(
         []const u8,
         "brotli-src",
-        "Path to a Brotli source tree (with c/common, c/dec, c/enc, c/include); compiled with Zig",
+        "Path to a Brotli source tree (with c/common, c/dec, c/include); compiled with Zig",
     ) orelse b.graph.environ_map.get("BROTLI_SRC");
     if (src_path) |src| return .{
         .include_dir = b.fmt("{s}/c/include", .{src}),
@@ -46,14 +49,13 @@ pub fn link(mod: *std.Build.Module, how: Link) void {
         .vendored => |lib| mod.linkLibrary(lib),
         .system => |lib_dir| {
             if (lib_dir) |path| mod.addLibraryPath(.{ .cwd_relative = path });
-            mod.linkSystemLibrary("brotlienc", .{});
             mod.linkSystemLibrary("brotlidec", .{});
             mod.linkSystemLibrary("brotlicommon", .{});
         },
     }
 }
 
-/// Brotli's common, decoder and encoder sources (google/brotli c/), as one
+/// Brotli's common and decoder sources (google/brotli c/), as one
 /// static library built by Zig for `target`. The list is explicit so that a
 /// source bump which adds or drops a file fails here instead of linking a
 /// partial library.
@@ -71,14 +73,6 @@ fn vendored(
     } });
     mod.addCSourceFiles(.{ .root = .{ .cwd_relative = b.fmt("{s}/c/dec", .{src}) }, .flags = flags, .files = &.{
         "bit_reader.c", "decode.c", "huffman.c", "prefix.c", "state.c", "static_init.c",
-    } });
-    mod.addCSourceFiles(.{ .root = .{ .cwd_relative = b.fmt("{s}/c/enc", .{src}) }, .flags = flags, .files = &.{
-        "backward_references.c", "backward_references_hq.c",     "bit_cost.c",        "block_splitter.c",
-        "brotli_bit_stream.c",   "cluster.c",                    "command.c",         "compound_dictionary.c",
-        "compress_fragment.c",   "compress_fragment_two_pass.c", "dictionary_hash.c", "encode.c",
-        "encoder_dict.c",        "entropy_encode.c",             "fast_log.c",        "histogram.c",
-        "literal_cost.c",        "memory.c",                     "metablock.c",       "static_dict.c",
-        "static_dict_lut.c",     "static_init.c",                "utf8_util.c",
     } });
     return b.addLibrary(.{ .name = "brotli", .root_module = mod, .linkage = .static });
 }
