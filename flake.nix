@@ -182,7 +182,7 @@
         # offline Zig cache from this source-bearing output; never publish
         # it to a public binary cache. This must stay the real fixed-output
         # hash for the current build.zig.zon. Never commit a placeholder.
-        zigDepsHash = "sha256-4V8JmW7djpZOgRrUz18niLEPixDhHodRj98vIBLE1w4=";
+        zigDepsHash = "sha256-Y48VObtzAmkVDL4Fia+ktEyC8aQmrpGblounIKWRQps=";
         zigDeps = assert pkgs.lib.hasInfix "archive/${libjxlz-src.rev}.tar.gz"
           (builtins.readFile ./build.zig.zon); pkgs.stdenv.mkDerivation {
           pname = "jpegz-zig-deps";

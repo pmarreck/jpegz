@@ -55,7 +55,19 @@ test "JxlOrigin mirrors libjxlz's origin enum exactly" {
 
 /// libjxlz's finding detail (since 439bbf1b), mirrored like `JxlOrigin`; the
 /// test below fails to compile when libjxlz appends a value.
-pub const JxlDetail = enum(i32) { none = 0, par2 = 1, zero_fill = 2, codestream_box_overrun = 3, jxlp_out_of_order = 4 };
+pub const JxlDetail = enum(i32) {
+	none = 0,
+	par2 = 1,
+	zero_fill = 2,
+	codestream_box_overrun = 3,
+	jxlp_out_of_order = 4,
+	/// jhgm gain-map bundles (libjxlz f4d89821, validate 2026-11-29); the
+	/// layout follows libjxl's reader, not normative text.
+	jhgm_bundle_overrun = 5,
+	jhgm_color_encoding = 6,
+	in_gain_map = 7,
+	jhgm_no_gain_map = 8,
+};
 
 test "JxlDetail mirrors libjxlz's detail enum exactly" {
 	comptime if (with_jxl) {
@@ -77,6 +89,10 @@ pub fn detailText(detail: JxlDetail) ?[]const u8 {
 		.zero_fill => "trailing bytes are all zero",
 		.codestream_box_overrun => "the final codestream box declares more bytes than the input holds, yet its codestream decodes completely",
 		.jxlp_out_of_order => "jxlp fragments are out of index order in a version-1 container; they are reassembled in index order",
+		.jhgm_bundle_overrun => "a jhgm gain-map bundle length runs past its box, or a fixed field does not fit (layout per libjxl's reader)",
+		.jhgm_color_encoding => "the jhgm gain-map color encoding does not parse within its bytes (layout per libjxl's reader)",
+		.in_gain_map => "in the gain-map codestream or compressed ICC inside a jhgm box",
+		.jhgm_no_gain_map => "a jhgm box whose lengths all fit holds no gain-map codestream (layout per libjxl's reader)",
 	};
 }
 
@@ -91,17 +107,20 @@ pub fn originFor(raw_code: i32, detail: JxlDetail) ?JxlOrigin {
 		// complete, is a writer's size error (owner, 2026-11-28).
 		2 => switch (detail) {
 			.codestream_box_overrun => .warn,
-			.none, .par2, .zero_fill, .jxlp_out_of_order => .fail,
+			.none, .par2, .zero_fill, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map => .fail,
 		},
 		// jxlp fragments out of index order in a version-1 container
 		// (owner, 2026-11-28: "WARN, like box sizes").
+		// A jhgm box without a gain map is a writer's choice, consistent in
+		// every field (validate, 2026-11-29); bundle damage is FAIL.
 		3 => switch (detail) {
-			.jxlp_out_of_order => .warn,
-			.none, .par2, .zero_fill, .codestream_box_overrun => .fail,
+			.jxlp_out_of_order, .jhgm_no_gain_map => .warn,
+			.none, .par2, .zero_fill, .codestream_box_overrun, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map => .fail,
 		},
+		// Inside a gain map, trailing bytes are never a PAR2 trailer.
 		19 => switch (detail) {
 			.par2 => .info,
-			.none, .zero_fill, .codestream_box_overrun, .jxlp_out_of_order => .warn,
+			.none, .zero_fill, .codestream_box_overrun, .jxlp_out_of_order, .jhgm_bundle_overrun, .jhgm_color_encoding, .in_gain_map, .jhgm_no_gain_map => .warn,
 		},
 		else => null,
 	};
