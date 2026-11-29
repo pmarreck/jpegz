@@ -173,10 +173,15 @@ const Codebook = struct {
 
 const Books = [2][4]Codebook;
 
-/// The entries a decode read, in first-read order.
+/// One flag per entry of every table a scan can read.
+const Entries = [2][4][256]bool;
+const no_entries: Entries = .{.{.{false} ** 256} ** 4} ** 2;
+
+/// The entries a decode read, in first-read order. The list holds every
+/// entry there is, so it never drops one.
 const Recorder = struct {
-    seen: [2][4][256]bool = .{.{.{false} ** 256} ** 4} ** 2,
-    list: [512]struct { class: Class, id: u2, index: u8 } = undefined,
+    seen: Entries = no_entries,
+    list: [2 * 4 * 256]struct { class: Class, id: u2, index: u8 } = undefined,
     n: usize = 0,
 
     fn add(self: *Recorder, class: Class, id: u2, index: usize) void {

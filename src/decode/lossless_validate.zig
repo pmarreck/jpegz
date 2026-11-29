@@ -189,7 +189,7 @@ pub fn validateEntropy(allocator: Allocator, data: []const u8, start: usize, fra
         }
         if ((mcu + 1) % columns == 0) recon.endMcuRow();
     }
-    try walk.end(&br);
+    try walk.end(data, &br);
     // Only a scan read without a fault is judged: after one the samples may
     // be the damage's, not the writer's.
     if (!walk.faulted) try recon.out_of_range.report(sink, frame.precision, scan.point_transform);

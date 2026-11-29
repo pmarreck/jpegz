@@ -135,13 +135,109 @@ tried) and lossless (111 to 172). On the noise fixture, the exact count is
 1 of 200 bytes, 50 of 200 swaps and 33 of 200 first symbols, with nothing
 misnamed.
 
-## Next step (proposed, not built)
+## Third pass: naming sparse damage at the scan's end
 
-The repair search could also run at a scan's end when several intervals
-failed, without the stop. When one table edit explains the failures, it
-would add the same finding (table, byte, fitting values), with nothing to
-stop. Many of the 552 "rejected, no stop" cases would then name their
-byte. Whether to add a finding there is a design choice, recorded in PLAN.
+Validate approved the next step (2026-11-29): at the end of a scan that
+no stop ended, run the same repair search over the whole scan, and when
+one edit explains the failures, add the same finding (51 FAIL, offset not
+exact) with nothing stopped. Its detail begins "N of the scan's M restart
+intervals that end in an RST did not decode correctly, and one edit to
+canonical Huffman table ...". The edit must hold over the whole scan:
+with it, every interval that ends in an RST decodes cleanly, the failing
+ones and the rest. (A first build lacked that condition and named edits
+under which, for example, only 34 of 63 intervals stayed clean.)
+
+Before it shipped, validate asked for a false-attribution control.
+`tools/coverage/entropy_false_attribution.lua` damages entropy-coded data
+only, with the tables intact: each case changes 1 or 2 bytes (BURST) in
+each of K intervals of one scan, never making or following an 0xFF. Any
+table the finding then names was never damaged. The true side is
+`huffman_naming.lua` over the three table profiles, as above. Two
+fixtures with the shortest intervals possible, one MCU each, were added
+for it: `huffman_restart_64x64_gray_1b.jpg` (64 one-block intervals of
+about 15 bytes) and `huffman_restart_64x64_rgb420_1b.jpg` (16 six-block
+intervals); provenance in tests/unit/fixtures/HUFFMAN_RESTART_PROVENANCE.md.
+
+### How many failed intervals before a table is named
+
+The final sweep covers six fixtures (the four above and the two DRI-1
+ones). The false side runs K = 2 to 10 and BURST 1 and 2, 200 cases each:
+21,600 entropy-only cases. The true side runs the three profiles, 200
+cases each: 3,600 table-damage cases. A name is counted by the number N
+of the scan's intervals that failed, so a floor F counts the names with
+N >= F. Every count reproduced exactly on a rerun.
+
+| floor | false names | true exact names |
+|---|---|---|
+| 2 | 289 | 472 |
+| 3 | 58 | 420 |
+| 4 | 10 | 379 |
+| 5 | 4 | 356 |
+| 6 | 0 | 320 |
+
+**The floor is 6** (validate, 2026-11-29). By the rule of three, zero
+false names in 21,600 cases bounds the false rate on this population
+below about 1 in 7,200 at 95% confidence. No true-side name pointed at the
+wrong table or byte at any floor.
+
+The record of how the floor got there, because each step corrected the
+last:
+- On the four original fixtures alone, with K = 2, 3, 4 and 6, the false
+  names were 129, 33, 1 and 0 at floors 2 to 5. All 129 were on
+  `baseline_128x128_dri4.jpg`. A floor of 5 looked clean.
+- The DRI-1 pair, damaged in 2 to 10 intervals at floor 5, gave no false
+  names in 5,600 cases.
+- The uniform sweep above then found 4 false names at floor 5, all on
+  the four-block fixture with exactly 5 failed intervals, at K values the
+  first runs had not tried there. All four were one edit: swapping AC 0's
+  symbols 0x01 and 0x02. Applied to the clean file, that swap leaves it
+  structurally valid (jpegz reports it valid), yet djpeg's pixels differ.
+  The Huffman parse resynchronizes after each misread, so every interval
+  still ends cleanly at its RST. Five short damaged intervals that fail
+  under the true table resync to a clean end under the swapped one.
+
+### A criterion tried and set aside: the edit may change only failing intervals
+
+Since clean structure cannot refute such an edit, we tried letting the
+clean intervals refute it. The rule: an edit is rejected if any decoded
+symbol differs in an interval that decodes cleanly with the file's tables.
+This is equivalent to rejecting an edit to a table entry such an interval
+reads, since up to that first read the decode is identical. Same sweep:
+
+| floor | false names, criterion on | true exact names, criterion on |
+|---|---|---|
+| 2 | 104 | 201 |
+| 3 | 10 | 186 |
+| 4 | 0 | 175 |
+| 5 | 0 | 171 |
+| 6 | 0 | 159 |
+
+The criterion reaches zero false names one floor lower, but there it keeps
+175 of the 379 true names the floor alone keeps. It loses 205 at floor 4:
+- by profile: swap 157, first symbol 40, byte 8;
+- by fixture (lost of named): gray DRI-1 74 of 75, 4:2:0 DRI-1 59 of
+  119, progressive 37 of 94, four-block 14 of 16, lossless 14 of 28,
+  noise (intervals over 1 KiB) 6 of 47;
+- failed intervals 4 to 40 (median 9). All 75 lost swap edits change the
+  size nibble.
+The cause is resynchronization again, now against true repairs. Under true
+table damage, some intervals that read the damaged code still end cleanly
+with wrong content. The criterion trusts them and rejects the true
+repair. The shorter the intervals, the more of them resync. "Clean" is
+weak evidence of right in exactly the case the criterion relied on.
+
+Validate chose the floor of 6 without the criterion: one rule, no second
+decode, 320 true names. A hybrid would have named 336: the criterion at 4
+or 5 failed intervals, the floor alone from 6, both zero false. A
+possible refinement, not built: weigh an edit by how many clean intervals
+read its entries against how many failing ones do. The false edit above
+is read by nearly every interval and explains 5 failures. Validate will
+consider it if it reaches zero false names at a lower floor with more
+true names.
+
+In all: 320 of 3,600 table-damage cases are named exactly at the scan's
+end. Before this work, the stop alone named the byte in 10 of 600 random
+single-byte cases.
 
 ## Reproduce
 
@@ -160,5 +256,16 @@ CORRUPTION_READER_PROFILES=tools/coverage/profiles \
 `CORRUPTION_READER` is `$(nix build ./tools/coverage --print-out-paths)/bin/corruption-reader`
 and `JPEGZ` a jpegz built at fedc52f (first pass) or at the commit that
 adds the second pass. `NAMING_VERBOSE=1` prints each case whose stop names
-another table or byte, or several tables. One case replays alone with
+another table or byte, or several tables; `NAMING_SCANEND_LOG=1` prints
+the failed-interval count of each exact scan-end name. The false side:
+
+```sh
+NAMING_SCANEND_LOG=1 luajit tools/coverage/entropy_false_attribution.lua \
+  JPEGZ 200 20261129 BURST K FIXTURE...
+```
+
+with BURST 1 or 2 and K the number of damaged intervals.
+`tools/coverage/scan_end_sweep.bash JPEGZ CORRUPTION_READER OUT_DIR` runs
+both sides of the third pass over the six fixtures and prints the names by
+floor; build JPEGZ with `scan_end_floor` lowered to 2 to see floors 2 to 5. One case replays alone with
 `corruption-reader corrupt jpeg_huffman_byte --master 0x6a7065677a --round N -o case.jpg FIXTURE`.

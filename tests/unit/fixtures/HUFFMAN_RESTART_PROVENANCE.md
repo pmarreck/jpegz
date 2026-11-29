@@ -47,3 +47,18 @@ s = (1103515245 s + 12345) mod 2^31, starting from s = 1 (PPM SHA-256
 | Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
 |---|---|---|---|---|
 | `huffman_restart_40x144_rgb444_q100_noise.jpg` | `-quality 100 -sample 1x1 -restart 1` | 18 | 24313 | `090a32ed02b05712bb07bd1abc7c4d77295d24bb32d4c49575b3c24d2040fdb0` |
+
+The two baseline fixtures with one-MCU restart intervals (2026-11-29) are
+the shortest-interval case for the false-attribution control of the
+scan-end table finding (docs/measurements/huffman-table-damage-2026-11-29.md).
+Same encoder (libjpeg-turbo 3.2.1 `cjpeg`, default quality) and the same
+64x64 binary PPM as the progressive 64x64 fixture, sample (x, y) = (4x mod
+256, 4y mod 256, 3xy mod 256) (PPM SHA-256
+`6ba2f1a1654bddf0754ab33e2ae538ff14e1f204203bf7dfaba5a6538099037f`).
+Rerunning each command reproduces the file byte for byte, and `djpeg`
+decodes both without warnings.
+
+| Fixture | Extra cjpeg options | Restart intervals | Bytes | SHA-256 |
+|---|---|---|---|---|
+| `huffman_restart_64x64_gray_1b.jpg` | `-grayscale -restart 1B` | 64 (one block each) | 1257 | `6ae59cb53d35ba9c7fda3e6a551e7bc0bc0d5b34917a15fb2ac78d946a37201e` |
+| `huffman_restart_64x64_rgb420_1b.jpg` | `-restart 1B` | 16 (one 4:2:0 MCU, six blocks, each) | 1659 | `542e9234bd2c30ab61522e3d9496c1d8715c2085b4a8135353496500d97aac78` |

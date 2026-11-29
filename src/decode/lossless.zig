@@ -542,6 +542,9 @@ fn decodeScan(
             "restart marker after the final MCU of the scan";
         if (options.findings_sink) |sink| try sink.emitExact(.fail, .restart_marker_unexpected, entropy_start + br.byte_pos, detail);
     };
+    // Sparse damage the evidence did not stop the scan for (validate,
+    // 2026-11-29): name the table when one edit explains it.
+    if (options.lenient) try watch.atScanEnd(data, entropy_start, &layout, options.findings_sink);
     if (options.findings_sink) |sink| try out_of_range.report(sink, precision, pt);
     // T.81 A.4: "The output of the decoder is rescaled by multiplying by
     // 2^Pt." Prediction runs on the reduced samples above, so the rescale

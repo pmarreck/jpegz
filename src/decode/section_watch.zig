@@ -28,6 +28,14 @@ pub const fail_threshold = 13;
 /// to stop a scan without a repair. A lost disk sector (512 bytes) or
 /// flash page (4 KiB) is shorter.
 pub const persist_bytes = 16 * 1024;
+/// Failed intervals a scan the evidence did not stop must have before the
+/// scan-end search may name a table (validate, 2026-11-29). With fewer, a
+/// table edit that happens to parse damaged entropy data cleanly is too
+/// likely: over 21,600 cases of entropy-only damage, the false names fell
+/// from 289 at a floor of 2 to 58, 10, 4 and none at 6, while 320 of 3,600
+/// table-damage cases were still named exactly (docs/measurements/
+/// huffman-table-damage-2026-11-29.md).
+pub const scan_end_floor = 6;
 const ring_len = 1024;
 
 pub const Class = repair_mod.Class;
@@ -64,6 +72,13 @@ pub const SectionWatch = struct {
     faults: [2][4]u16 = .{ .{0} ** 4, .{0} ** 4 },
     searched: bool = false,
     stopped: bool = false,
+    /// For the scan-end search: how many recorded intervals failed in the
+    /// whole scan, and the first failing and good ones as samples.
+    scan_failed: usize = 0,
+    fail_starts: [16]u64 = undefined,
+    n_fail_starts: usize = 0,
+    good_starts: [3]u64 = undefined,
+    n_good_starts: usize = 0,
 
     /// The scan decodes with table `t`.
     pub fn use(self: *SectionWatch, t: Table) void {
@@ -81,6 +96,14 @@ pub const SectionWatch = struct {
     /// at `end`: record it and say what to do.
     pub fn endInterval(self: *SectionWatch, failed: bool, start: u64, end: u64) Verdict {
         if (self.stopped) return .none;
+        self.scan_failed += @intFromBool(failed);
+        if (failed and self.n_fail_starts < self.fail_starts.len) {
+            self.fail_starts[self.n_fail_starts] = start;
+            self.n_fail_starts += 1;
+        } else if (!failed and self.n_good_starts < self.good_starts.len) {
+            self.good_starts[self.n_good_starts] = start;
+            self.n_good_starts += 1;
+        }
         const slot = self.next % ring_len;
         if (self.count == ring_len) self.drop();
         self.failed[slot] = failed;
@@ -141,6 +164,22 @@ pub const SectionWatch = struct {
         return true;
     }
 
+    /// At the end of a scan that the evidence did not stop: when at least
+    /// `scan_end_floor` of its recorded intervals (each ends in an RST)
+    /// failed, run the same repair search over samples from the whole scan,
+    /// and when one edit explains them all and keeps every other interval
+    /// clean, record the finding (validate, 2026-11-29: 51 FAIL, not exact).
+    /// Sparse damage, too thin to stop a scan, gets named this way.
+    pub fn atScanEnd(self: *SectionWatch, data: []const u8, scan_at: usize, layout: ?*const repair_mod.Layout, sink: ?*FindingsSink) !void {
+        if (self.stopped or self.scan_failed < scan_end_floor) return;
+        const l = layout orelse return;
+        const r = repair_mod.search(data, scan_at, l.*, self.fail_starts[0..self.n_fail_starts], self.good_starts[0..self.n_good_starts], self.scan_failed) orelse return;
+        // The edit must hold over the whole scan: every interval that ends
+        // in an RST decodes cleanly with it, the failing ones and the rest.
+        if (r.intervals == 0 or r.fit < r.intervals) return;
+        try self.reportRepairAs(.scan_end, sink, r, data, scan_at);
+    }
+
     fn drop(self: *SectionWatch) void {
         self.count -= 1;
         self.count_failed -= @intFromBool(self.failed[self.head]);
@@ -173,11 +212,20 @@ pub const SectionWatch = struct {
     /// The finding for a repair the search found: FAIL 51, not exact, at
     /// the edited byte.
     pub fn reportRepair(self: *const SectionWatch, sink: ?*FindingsSink, r: repair_mod.Repair, data: []const u8, scan_at: usize) !void {
+        return self.reportRepairAs(.stop, sink, r, data, scan_at);
+    }
+
+    /// The repair finding when the evidence stops the scan (`stop`), or at
+    /// the end of a scan it did not stop (`scan_end`).
+    fn reportRepairAs(self: *const SectionWatch, comptime form: enum { stop, scan_end }, sink: ?*FindingsSink, r: repair_mod.Repair, data: []const u8, scan_at: usize) !void {
         const s = sink orelse return;
         var buf: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const range = repair_mod.tableRange(data, scan_at, r.table).?;
-        w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and ", .{ r.recent_failed, window_len }) catch {};
+        switch (form) {
+            .stop => w.print("decoding stopped: {d} of the last {d} restart intervals did not decode correctly, and ", .{ r.recent_failed, window_len }) catch {},
+            .scan_end => w.print("{d} of the scan's {d} restart intervals that end in an RST did not decode correctly, and ", .{ r.recent_failed, r.intervals }) catch {},
+        }
         if (r.n_ties == 0) {
             w.print("one edit to canonical Huffman table {s} {d} (bytes {d} to {d}) makes the {d} sampled failing intervals decode cleanly", .{ name(r.table.class), r.table.id, range[0], range[1], r.sampled }) catch {};
             if (r.kept > 0) w.print(" and keeps the {d} sampled good interval{s} clean", .{ r.kept, if (r.kept == 1) "" else "s" }) catch {};

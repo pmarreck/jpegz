@@ -282,6 +282,8 @@ test "a burst over many small intervals does not stop the scan" {
     defer sink.deinit();
     try decodeFindings(allocator, data, &sink);
     try std.testing.expect(try stopFinding(sink.items()) == null);
+    // Nor is any table named at the scan's end: no edit explains a burst.
+    for (sink.items()) |f| try std.testing.expect(std.mem.indexOf(u8, f.detail orelse "", "canonical Huffman table") == null);
     var faults: usize = 0;
     for (sink.items()) |f| faults += @intFromBool(f.severity == .fail and f.code == .entropy_decode_invalid);
     try std.testing.expectEqual(@as(usize, 32), faults);

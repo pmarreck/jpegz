@@ -65,18 +65,23 @@ local tables = function(d)
 end
 
 local classes = { "exact", "table", "ambiguous", "other", "no-stop", "accepted" }
+-- Of the exact names, those from the scan-end form, and those that also
+-- pass the candidate tightenings (every interval decodes, edit unique).
+local extras = { "scan_end_exact", "scan_end_exact_full_unique" }
 local total = {}
 for _, c in ipairs(classes) do total[c] = 0 end
+for _, c in ipairs(extras) do total[c] = 0 end
 local tmp = os.getenv("NAMING_CASE") or "huffman_naming_case.jpg"
 -- NAMING_VERBOSE=1 prints each case whose stop names another table or byte.
 local verbose = os.getenv("NAMING_VERBOSE") == "1"
-print("fixture\trounds\t" .. table.concat(classes, "\t"))
+print("fixture\trounds\t" .. table.concat(classes, "\t") .. "\t" .. table.concat(extras, "\t"))
 for i = 6, #arg do
   local fixture = arg[i]
   local orig = slurp(fixture)
   local tabs = tables(orig)
   local count = {}
   for _, c in ipairs(classes) do count[c] = 0 end
+  for _, c in ipairs(extras) do count[c] = 0 end
   for round = 0, rounds - 1 do
     sh(table.concat({ quote(cr), "corrupt", profile, "--master", master, "--round", tostring(round), "-o", quote(tmp), quote(fixture), "2>/dev/null" }, " "))
     local d = slurp(tmp)
@@ -97,7 +102,8 @@ for i = 6, #arg do
     if verdict == "valid" or verdict == "known_defect" then
       class = "accepted"
     else
-      local stop = report:match("decoding stopped[^\n]*")
+      -- The stop form, or the scan-end form (validate, 2026-11-29).
+      local stop = report:match("decoding stopped[^\n]*") or report:match("%d+ of the scan.s %d+ restart intervals that end in an RST did not decode correctly[^\n]*")
       if not stop then
         class = "no-stop"
       else
@@ -120,6 +126,23 @@ for i = 6, #arg do
           local all = #named > 0
           for _, n in ipairs(named) do all = all and is_changed[n] == true end
           class = all and "exact" or "table"
+          if class == "exact" and not stop:match("^decoding stopped") then
+            -- NAMING_SCANEND_LOG=1: the failed-interval count of each exact
+            -- scan-end name, on stderr ("SCAN_END_EXACT N").
+            if os.getenv("NAMING_SCANEND_LOG") == "1" then
+              local u = not stop:match(" or 0x") and not stop:match("fits? as many") and not stop:match("not determined")
+              io.stderr:write(("SCAN_END_EXACT %s unique=%d %s r%d %s\n"):format(stop:match("^(%d+) of the scan.s %d+ restart intervals") or "?", u and 1 or 0,
+                fixture:match("([^/]+)%.jpg$"), round, stop:match("swapping bytes [^;]*") or stop:match("reading byte [^;]*") or "?"))
+            end
+            count.scan_end_exact = count.scan_end_exact + 1
+            total.scan_end_exact = total.scan_end_exact + 1
+            local fit, of = stop:match("with it, (%d+) of the scan.s (%d+)")
+            local unique = not stop:match(" or 0x") and not stop:match("fits? as many")
+            if fit and fit == of and unique then
+              count.scan_end_exact_full_unique = count.scan_end_exact_full_unique + 1
+              total.scan_end_exact_full_unique = total.scan_end_exact_full_unique + 1
+            end
+          end
         else
           class = "other"
         end
@@ -134,9 +157,11 @@ for i = 6, #arg do
   end
   local row = { fixture, tostring(rounds) }
   for _, c in ipairs(classes) do row[#row + 1] = tostring(count[c]) end
+  for _, c in ipairs(extras) do row[#row + 1] = tostring(count[c]) end
   print(table.concat(row, "\t"))
 end
 local row = { "(all)", "" }
 for _, c in ipairs(classes) do row[#row + 1] = tostring(total[c]) end
+for _, c in ipairs(extras) do row[#row + 1] = tostring(total[c]) end
 print(table.concat(row, "\t"))
 os.remove(tmp)

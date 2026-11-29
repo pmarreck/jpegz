@@ -20,6 +20,7 @@ test {
     _ = @import("decode_lenient_findings.zig");
     _ = @import("decode_tolerant_entropy.zig");
     _ = @import("decode_table_damage.zig");
+    _ = @import("decode_table_damage_scan_end.zig");
     _ = @import("decode_tolerant_lossless.zig");
     _ = @import("decode_arith_tolerant.zig");
     _ = @import("decode_public_findings.zig");

@@ -222,5 +222,8 @@ pub fn decodeScanEntropy(
             return fail("rst_after_final_mcu", error.BackendError);
         }
     }
+    // Sparse damage the evidence did not stop the scan for (validate,
+    // 2026-11-29): name the table when one edit explains it.
+    if (options.lenient) try lenient_state.watch.atScanEnd(data, base, &layout, options.findings_sink);
     return .{ .consumed = br.byte_pos, .truncated = lenient_state.truncation_seen };
 }

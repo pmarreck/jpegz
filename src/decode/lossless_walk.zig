@@ -179,7 +179,8 @@ pub const Walk = struct {
 
     /// After the scan's last MCU: the marker that ends its data. An RST
     /// there is 57; the walk then moves to the scan's end.
-    pub fn end(self: *Walk, br: *BitReader) Error!void {
+    /// `data` is the whole file, as for `boundary`.
+    pub fn end(self: *Walk, data: []const u8, br: *BitReader) Error!void {
         if (!self.abandoned) _ = try self.close(br, null, "invalid lossless Huffman entropy at scan end");
         if (!br.marker_seen) return error.TruncatedStream;
         if (br.marker_byte == 0xdc) return error.NotImplemented;
@@ -198,5 +199,8 @@ pub const Walk = struct {
             br.skipToScanEnd();
             if (!br.marker_seen) return error.TruncatedStream;
         }
+        // Sparse damage the evidence did not stop the scan for (validate,
+        // 2026-11-29): name the table when one edit explains it.
+        try self.watch.atScanEnd(data, self.start, &self.layout, self.sink);
     }
 };
