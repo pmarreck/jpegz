@@ -148,6 +148,10 @@ pub const table = std.EnumArray(FindingCode, Entry).init(.{
 	.profile_violation = .{ .owner = .jp2z, .basis = .leaf_registry, .commit = "82111d7", .date = "2026-09-19" },
 	.reversible_exponent_mismatch = .{ .owner = .jp2z, .basis = .leaf_registry, .commit = "82111d7", .date = "2026-09-19" },
 	.cblk_contribution_ends_ff = .{ .owner = .jp2z, .basis = .{ .coordinator = "2026-10-28" }, .commit = "446274f", .date = "2026-10-28" },
+	.jxl_invalid_coefficient_order = .{ .owner = .libjxlz, .basis = .{ .validate = "2026-11-29" }, .commit = null, .date = "2026-11-29" },
+	.jxl_invalid_patch = .{ .owner = .libjxlz, .basis = .{ .validate = "2026-11-29" }, .commit = null, .date = "2026-11-29" },
+	.jxl_invalid_ac_strategy = .{ .owner = .libjxlz, .basis = .{ .validate = "2026-11-29" }, .commit = null, .date = "2026-11-29" },
+	.jxl_invalid_toc_permutation = .{ .owner = .libjxlz, .basis = .{ .validate = "2026-11-29" }, .commit = null, .date = "2026-11-29" },
 });
 
 /// Writes the complete `docs/FINDING_CODES.md` in numeric order.

@@ -379,4 +379,16 @@ pub const FindingCode = enum(u32) {
     reversible_exponent_mismatch = 260,
 	// Mirrored from the approved leaf registry: strict FAIL / lenient WARN.
 	cblk_contribution_ends_ff = 261,
+	// validate-assigned 2026-11-29 for libjxlz 439bbf1b's codes 20-23, all
+	// FAIL, located at the containing frame (not exact). The JXL band
+	// 180-199 is full, so they follow the highest code.
+	// Raw 20: a coefficient order that is not a permutation.
+	jxl_invalid_coefficient_order = 262,
+	// Raw 21: a patch outside the frame, or with a negative offset.
+	jxl_invalid_patch = 263,
+	// Raw 22: an AC strategy outside the 27 defined.
+	jxl_invalid_ac_strategy = 264,
+	// Raw 23: a TOC permutation whose Lehmer count or rank runs past the
+	// elements left.
+	jxl_invalid_toc_permutation = 265,
 };

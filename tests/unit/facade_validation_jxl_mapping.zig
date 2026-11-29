@@ -69,11 +69,11 @@ test "JPEG XL entropy findings preserve names and reject inconsistent verdicts" 
 }
 
 test "JXL finding classifier separates every current pair from unknown and inconsistent pairs" {
-	const raw_codes = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 67, 197, std.math.maxInt(i32) };
+	const raw_codes = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 67, 197, std.math.maxInt(i32) };
 	for (raw_codes) |raw_code| {
 		for (0..6) |value| {
 			const raw_verdict: i32 = @as(i32, @intCast(value)) - 1;
-			const known = raw_code >= 1 and raw_code <= 19;
+			const known = raw_code >= 1 and raw_code <= 23;
 			// Trailing data (19) without an origin is taken as WARN: valid.
 			const expected_raw: i32 = if (raw_code == 4) 2 else if (raw_code >= 5 and raw_code <= 8) 3 else if (raw_code == 19) 0 else 1;
 			const expected: jpegz.StrictVerdict = if (raw_code == 0 and raw_verdict == 0)
@@ -92,7 +92,9 @@ test "JXL finding classifier separates every current pair from unknown and incon
 			try std.testing.expectEqual(expected, mapped.verdict);
 			try std.testing.expectEqual(known, mapped.code != null);
 			if (known) {
-				const wire: u32 = @intCast(raw_code + (if (raw_code <= 8) @as(i32, 179) else 180));
+				// 1-8 are 180-187, 9-19 are 189-199, and 20-23 (validate,
+				// 2026-11-29) are 262-265 after the full JXL band.
+				const wire: u32 = @intCast(raw_code + (if (raw_code <= 8) @as(i32, 179) else if (raw_code <= 19) @as(i32, 180) else 242));
 				try std.testing.expectEqual(wire, @intFromEnum(mapped.code.?));
 			}
 			// Owner, 2026-11-05: every corrupt pair, including nonzero padding (9)
@@ -476,3 +478,18 @@ test "validateAny calls an unrecognized container indeterminate, never valid" {
 	try std.testing.expectEqual(jpegz.FindingCode.unrecognized_container, result.findings.items[0].code.?);
 }
 
+
+test "a crafted palette over meta channels is corrupt, not an abort (libjxlz 0c467d06)" {
+    // Before libjxlz 0c467d06 this 59-byte stream underflowed the modular
+    // meta channel count and aborted the process (panic: integer overflow),
+    // in jpegz and in validate through it. Only the verdict class is pinned:
+    // the finding comes from the zero filler after the header.
+    const allocator = std.testing.allocator;
+    const bytes = @embedFile("fixtures/jxl_palette_meta_underflow_corrupt.jxl");
+    var result = try jpegz.jpegxl.validate(allocator, bytes, jpegz.jpegxl.default_options);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, result.verdict);
+    var any = try jpegz.validateAny(allocator, bytes);
+    defer any.deinit(allocator);
+    try std.testing.expectEqual(jpegz.StrictVerdict.corrupt, any.verdict);
+}

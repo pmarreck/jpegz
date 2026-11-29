@@ -28,6 +28,10 @@ pub fn jxlCode(raw: i32) ?FindingCode {
 		17 => .jxl_invalid_icc_symbol,
 		18 => .jxl_invalid_modular_transform,
 		19 => .jxl_trailing_data,
+		20 => .jxl_invalid_coefficient_order,
+		21 => .jxl_invalid_patch,
+		22 => .jxl_invalid_ac_strategy,
+		23 => .jxl_invalid_toc_permutation,
         else => null,
     };
 }
@@ -49,12 +53,55 @@ test "JxlOrigin mirrors libjxlz's origin enum exactly" {
 	};
 }
 
+/// libjxlz's finding detail (since 439bbf1b), mirrored like `JxlOrigin`; the
+/// test below fails to compile when libjxlz appends a value.
+pub const JxlDetail = enum(i32) { none = 0, par2 = 1, zero_fill = 2, codestream_box_overrun = 3, jxlp_out_of_order = 4 };
+
+test "JxlDetail mirrors libjxlz's detail enum exactly" {
+	comptime if (with_jxl) {
+		const leaf_fields = @typeInfo(libjxlz.ffi.decode.JxlValidationDetail).@"enum".fields;
+		if (leaf_fields.len != @typeInfo(JxlDetail).@"enum".fields.len)
+			@compileError("libjxlz changed JxlValidationDetail; classify the new detail in originFor");
+		for (leaf_fields, @typeInfo(JxlDetail).@"enum".fields) |leaf, mine| {
+			if (leaf.value != mine.value) @compileError("libjxlz renumbered JxlValidationDetail");
+		}
+	};
+}
+
+/// The origin libjxlz's rule gives a code and detail (its validationOrigin),
+/// or null for a code this mapping does not know. A detail outside a code's
+/// pairing keeps the code's own origin, as there.
+pub fn originFor(raw_code: i32, detail: JxlDetail) ?JxlOrigin {
+	return switch (raw_code) {
+		1, 9...18, 20...23 => .fail,
+		4...8 => .none,
+		// A codestream box that overruns the input, yet whose codestream is
+		// complete, is a writer's size error (owner, 2026-11-28).
+		2 => switch (detail) {
+			.codestream_box_overrun => .warn,
+			.none, .par2, .zero_fill, .jxlp_out_of_order => .fail,
+		},
+		// jxlp fragments out of index order in a version-1 container
+		// (owner, 2026-11-28: "WARN, like box sizes").
+		3 => switch (detail) {
+			.jxlp_out_of_order => .warn,
+			.none, .par2, .zero_fill, .codestream_box_overrun => .fail,
+		},
+		19 => switch (detail) {
+			.par2 => .info,
+			.none, .zero_fill, .codestream_box_overrun, .jxlp_out_of_order => .warn,
+		},
+		else => null,
+	};
+}
+
 /// Maps a libjxlz finding by its origin, the class libjxlz assigns each code
-/// and detail (since libjxlz 2cf83070). FAIL is corrupt, WARN and INFO are
-/// valid, NONE marks tool reach (unsupported or inconclusive). A pairing
-/// libjxlz's own rule cannot produce, or a verdict that disagrees with the
-/// origin, is indeterminate, so version skew cannot manufacture a clean result.
-pub fn mapJxlFindingWithOrigin(raw_verdict: i32, raw_code: i32, raw_origin: i32) MappedFinding {
+/// and detail (since libjxlz 2cf83070; by detail too since 439bbf1b). FAIL is
+/// corrupt, WARN and INFO are valid, NONE marks tool reach (unsupported or
+/// inconclusive). An origin libjxlz's own rule would not give that code and
+/// detail, an unknown detail, or a verdict that disagrees with the origin is
+/// indeterminate, so version skew cannot manufacture a clean result.
+pub fn mapJxlFindingWithOrigin(raw_verdict: i32, raw_code: i32, raw_origin: i32, raw_detail: i32) MappedFinding {
 	if (raw_verdict == 0 and raw_code == 0) {
 		return .{ .verdict = .valid, .code = null, .severity = .pass };
 	}
@@ -62,13 +109,8 @@ pub fn mapJxlFindingWithOrigin(raw_verdict: i32, raw_code: i32, raw_origin: i32)
 		return .{ .verdict = .indeterminate, .code = null, .severity = .warn };
 	const inconsistent = MappedFinding{ .verdict = .indeterminate, .code = code, .severity = .warn };
 	const origin = std.enums.fromInt(JxlOrigin, raw_origin) orelse return inconsistent;
-	const plausible = switch (raw_code) {
-		1, 2, 3, 9...18 => origin == .fail,
-		4...8 => origin == .none,
-		19 => origin == .warn or origin == .info,
-		else => false,
-	};
-	if (!plausible) return inconsistent;
+	const detail = std.enums.fromInt(JxlDetail, raw_detail) orelse return inconsistent;
+	if (originFor(raw_code, detail) != origin) return inconsistent;
 	const mapped: MappedFinding = switch (origin) {
 		.fail => .{ .verdict = .corrupt, .code = code, .severity = .fail },
 		.warn => .{ .verdict = .valid, .code = code, .severity = .warn },
@@ -89,15 +131,12 @@ pub fn mapJxlFindingWithOrigin(raw_verdict: i32, raw_code: i32, raw_origin: i32)
 	return mapped;
 }
 
-/// The same mapping for a record without an origin, using the origin
-/// libjxlz's rule assigns the code (trailing data is taken as WARN).
+/// The same mapping for a record without an origin or detail, using the
+/// origin libjxlz's rule assigns the code with no detail (trailing data is
+/// taken as WARN).
 pub fn mapJxlFinding(raw_verdict: i32, raw_code: i32) MappedFinding {
-	const origin: JxlOrigin = switch (raw_code) {
-		1, 2, 3, 9...18 => .fail,
-		19 => .warn,
-		else => .none,
-	};
-	return mapJxlFindingWithOrigin(raw_verdict, raw_code, @intFromEnum(origin));
+	const origin = originFor(raw_code, .none) orelse .none;
+	return mapJxlFindingWithOrigin(raw_verdict, raw_code, @intFromEnum(origin), @intFromEnum(JxlDetail.none));
 }
 
 /// libjxlz's finding severity is a recoverability axis: WARNING means only

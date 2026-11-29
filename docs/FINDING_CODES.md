@@ -118,3 +118,7 @@ coordinator approved codes before 2026-11-06).
 | 259 | `profile_violation` | jp2z | Assigned in jp2z's leaf registry | 82111d7 (2026-09-19) |
 | 260 | `reversible_exponent_mismatch` | jp2z | Assigned in jp2z's leaf registry | 82111d7 (2026-09-19) |
 | 261 | `cblk_contribution_ends_ff` | jp2z | Coordinator approval, 2026-10-28 | 446274f (2026-10-28) |
+| 262 | `jxl_invalid_coefficient_order` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
+| 263 | `jxl_invalid_patch` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
+| 264 | `jxl_invalid_ac_strategy` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |
+| 265 | `jxl_invalid_toc_permutation` | libjxlz | validate approval, 2026-11-29 | this commit (2026-11-29) |

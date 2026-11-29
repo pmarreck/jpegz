@@ -13,3 +13,23 @@ corpus at exact `libjxlz` commit
 The latter two are valid files whose current leaf implementation cannot fully
 validate. They are controls against the dangerous promotion of unsupported or
 indeterminate input to valid or corrupt.
+
+## Crafted-input regression (2026-11-29)
+
+`jxl_palette_meta_underflow_corrupt.jxl` (59 bytes, SHA-256
+`d57c0f7d91e82a0b5ca0a3034e01731dcb090cf2961855e88b5619cf6ebefb00`) is
+libjxlz's reproducer for its commit `0c467d06`, captured from `buildStream`
+in libjxlz's `src/capi/palette_meta_channels_test.zig` and handed to jpegz
+by libjxlz. It is `lossless_4x4.jxl`'s codestream and frame headers around
+one section. That section's modular header lists four palette transforms:
+three single-channel palettes (begin_c 0, 2 and 4), which leave three equal
+2x1 meta channels, then one palette over those three meta channels. 32 zero
+bytes follow.
+
+Before libjxlz `0c467d06`, reading that header underflowed the meta
+channel count (`2 - nb` in unsigned arithmetic) and aborted the process
+with "panic: integer overflow". jpegz at libjxlz `1d3c7b20` did too, as
+did validate through it. From `0c467d06` on, it validates as corrupt
+(libjxlz reports `invalid_ans_state` from the zero bytes). djxl 0.12.0
+rejects it as well. The test pins only the verdict class (corrupt, no
+abort): the specific finding comes from the filler, not the palettes.

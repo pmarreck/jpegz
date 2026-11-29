@@ -12,6 +12,7 @@ const StrictValidationResult = @import("facade_validation.zig").StrictValidation
 const MappedFinding = @import("facade_validation.zig").MappedFinding;
 const jxlCode = @import("facade_jxl_map.zig").jxlCode;
 const JxlOrigin = @import("facade_jxl_map.zig").JxlOrigin;
+const JxlDetail = @import("facade_jxl_map.zig").JxlDetail;
 const mapJxlFindingWithOrigin = @import("facade_jxl_map.zig").mapJxlFindingWithOrigin;
 const mapJxlFinding = @import("facade_jxl_map.zig").mapJxlFinding;
 const jxlFailsRegardlessOfRecovery = @import("facade_jxl_map.zig").jxlFailsRegardlessOfRecovery;
@@ -25,6 +26,8 @@ const JxlReportedFinding = struct {
 	raw_severity: i32,
 	/// libjxlz's origin; null for records that predate it.
 	raw_origin: ?i32 = null,
+	/// libjxlz's detail (0, none, for records that predate it).
+	raw_detail: i32 = 0,
 	offset: u64,
 	host_offset: u64,
 	exact: bool,
@@ -51,7 +54,7 @@ const JxlVerdictState = struct {
 
 fn translateJxlFinding(raw: JxlReportedFinding, input_size: usize, host_base: u64) StrictFinding {
 	const mapped = if (raw.raw_origin) |origin|
-		mapJxlFindingWithOrigin(raw.raw_verdict, raw.raw_code, origin)
+		mapJxlFindingWithOrigin(raw.raw_verdict, raw.raw_code, origin, raw.raw_detail)
 	else
 		mapJxlFinding(raw.raw_verdict, raw.raw_code);
 	const offset: ?u64 = if (raw.offset <= input_size) raw.offset else null;
@@ -106,13 +109,15 @@ fn validateJxlWithFindings(
             const raw_code: i32 = @intCast(@intFromEnum(finding.code));
             const raw_severity: i32 = @intCast(@intFromEnum(finding.severity));
             const raw_origin: i32 = @intCast(@intFromEnum(finding.origin));
-            const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin);
+            const raw_detail: i32 = @intCast(@intFromEnum(finding.detail));
+            const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin, raw_detail);
 			self.verdict_state.observe(mapped);
             self.findings.append(self.allocator, translateJxlFinding(.{
 				.raw_verdict = raw_verdict,
 				.raw_code = raw_code,
 				.raw_severity = raw_severity,
 				.raw_origin = raw_origin,
+				.raw_detail = raw_detail,
                 .offset = finding.byte_offset,
                 .host_offset = finding.host_byte_offset,
                 .exact = finding.offset_is_exact != 0,
@@ -148,7 +153,8 @@ fn validateJxlWithFindings(
     const raw_verdict: i32 = @intCast(@intFromEnum(leaf.verdict));
     const raw_code: i32 = @intCast(@intFromEnum(leaf.code));
     const raw_origin: i32 = @intCast(@intFromEnum(leaf.origin));
-    const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin);
+    const raw_detail: i32 = @intCast(@intFromEnum(leaf.detail));
+    const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin, raw_detail);
     result.verdict = collector.verdict_state.finish(mapped);
     result.frames_validated = leaf.frames_validated;
     result.decode_complete = leaf.decode_complete != 0;
@@ -202,7 +208,8 @@ pub fn validateJxl(
     const raw_verdict: i32 = @intCast(@intFromEnum(leaf.verdict));
     const raw_code: i32 = @intCast(@intFromEnum(leaf.code));
     const raw_origin: i32 = @intCast(@intFromEnum(leaf.origin));
-    const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin);
+    const raw_detail: i32 = @intCast(@intFromEnum(leaf.detail));
+    const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin, raw_detail);
     var result = StrictValidationResult{
         .verdict = mapped.verdict,
         .format = .jpeg_xl,
@@ -406,7 +413,7 @@ test "libjxlz's origin rule agrees with the facade for every code and detail" {
 				.JXL_VALIDATION_ORIGIN_WARN, .JXL_VALIDATION_ORIGIN_INFO, .JXL_VALIDATION_ORIGIN_KNOWN_DEFECT => 0,
 				.JXL_VALIDATION_ORIGIN_NONE => if (raw_code == 4) 2 else 3,
 			};
-			const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin);
+			const mapped = mapJxlFindingWithOrigin(raw_verdict, raw_code, raw_origin, @intFromEnum(detail));
 			try std.testing.expect(mapped.code != null);
 			const expected: StrictVerdict = switch (origin) {
 				.JXL_VALIDATION_ORIGIN_FAIL => .corrupt,
@@ -425,12 +432,45 @@ test "libjxlz's origin rule agrees with the facade for every code and detail" {
 
 test "JXL origins the rule cannot produce fail closed" {
 	// Unknown origin value, FAIL with a valid verdict, trailing data as FAIL,
-	// a FAIL code reported as WARN, and a tool-reach code with an origin.
-	const cases = [_][3]i32{ .{ 1, 2, 99 }, .{ 0, 2, 1 }, .{ 1, 19, 1 }, .{ 0, 17, 2 }, .{ 3, 5, 1 } };
+	// a FAIL code reported as WARN, a tool-reach code with an origin; and by
+	// detail (libjxlz 439bbf1b): a truncation WARN without the box-overrun
+	// detail, a malformed WARN without out-of-order jxlp, trailing data INFO
+	// without PAR2, a new code reported as WARN, and an unknown detail.
+	const W = @intFromEnum(JxlOrigin.warn);
+	const I = @intFromEnum(JxlOrigin.info);
+	const F = @intFromEnum(JxlOrigin.fail);
+	const D = struct {
+		const none = @intFromEnum(JxlDetail.none);
+		const par2 = @intFromEnum(JxlDetail.par2);
+		const overrun = @intFromEnum(JxlDetail.codestream_box_overrun);
+		const out_of_order = @intFromEnum(JxlDetail.jxlp_out_of_order);
+	};
+	const cases = [_][4]i32{
+		.{ 1, 2, 99, D.none }, .{ 0, 2, 1, D.none }, .{ 1, 19, 1, D.none }, .{ 0, 17, 2, D.none }, .{ 3, 5, 1, D.none },
+		.{ 0, 2, W, D.none },  .{ 0, 2, W, D.out_of_order }, .{ 0, 3, W, D.overrun }, .{ 0, 19, I, D.none },
+		.{ 0, 22, W, D.none }, .{ 1, 20, F, 99 },
+	};
 	for (cases) |case| {
-		try std.testing.expectEqual(StrictVerdict.indeterminate, mapJxlFindingWithOrigin(case[0], case[1], case[2]).verdict);
+		errdefer std.debug.print("case {any}\n", .{case});
+		try std.testing.expectEqual(StrictVerdict.indeterminate, mapJxlFindingWithOrigin(case[0], case[1], case[2], case[3]).verdict);
 	}
-	const par2 = mapJxlFindingWithOrigin(0, 19, @intFromEnum(JxlOrigin.info));
+	// The pairings the rule does give.
+	const overrun = mapJxlFindingWithOrigin(0, 2, W, D.overrun);
+	try std.testing.expectEqual(StrictVerdict.valid, overrun.verdict);
+	try std.testing.expectEqual(Severity.warn, overrun.severity);
+	try std.testing.expectEqual(FindingCode.jxl_truncated, overrun.code.?);
+	const out_of_order = mapJxlFindingWithOrigin(0, 3, W, D.out_of_order);
+	try std.testing.expectEqual(StrictVerdict.valid, out_of_order.verdict);
+	try std.testing.expectEqual(FindingCode.jxl_malformed, out_of_order.code.?);
+	try std.testing.expectEqual(StrictVerdict.corrupt, mapJxlFindingWithOrigin(1, 2, F, D.none).verdict);
+	try std.testing.expectEqual(StrictVerdict.corrupt, mapJxlFindingWithOrigin(1, 3, F, D.none).verdict);
+	for ([_]FindingCode{ .jxl_invalid_coefficient_order, .jxl_invalid_patch, .jxl_invalid_ac_strategy, .jxl_invalid_toc_permutation }, 20..) |want, raw| {
+		const m = mapJxlFindingWithOrigin(1, @intCast(raw), F, D.none);
+		try std.testing.expectEqual(StrictVerdict.corrupt, m.verdict);
+		try std.testing.expectEqual(Severity.fail, m.severity);
+		try std.testing.expectEqual(want, m.code.?);
+	}
+	const par2 = mapJxlFindingWithOrigin(0, 19, @intFromEnum(JxlOrigin.info), D.par2);
 	try std.testing.expectEqual(StrictVerdict.valid, par2.verdict);
 	try std.testing.expectEqual(Severity.info, par2.severity);
 	try std.testing.expectEqual(FindingCode.jxl_trailing_data, par2.code.?);
@@ -441,10 +481,10 @@ test "JXL origins the rule cannot produce fail closed" {
 	try std.testing.expectEqual(Severity.warn, other.severity);
 	const info = translateJxlFinding(.{
 		.raw_verdict = 0, .raw_code = 19, .raw_severity = 1, .raw_origin = @intFromEnum(JxlOrigin.info),
-		.offset = 20, .host_offset = 20, .exact = true,
+		.raw_detail = @intFromEnum(JxlDetail.par2), .offset = 20, .host_offset = 20, .exact = true,
 	}, 20, 0);
 	try std.testing.expectEqual(Severity.info, info.severity);
-	const modular = mapJxlFindingWithOrigin(1, 18, @intFromEnum(JxlOrigin.fail));
+	const modular = mapJxlFindingWithOrigin(1, 18, @intFromEnum(JxlOrigin.fail), @intFromEnum(JxlDetail.none));
 	try std.testing.expectEqual(FindingCode.jxl_invalid_modular_transform, modular.code.?);
 	try std.testing.expectEqual(StrictVerdict.corrupt, modular.verdict);
 }
