@@ -53,7 +53,7 @@ trap cleanup EXIT
 	cat <<'EOF'
 set -u
 if [[ ${1:-} == --about ]]; then
-	echo "corruption-reader 0.7.0 test double"
+	echo "corruption-reader 0.9.0 test double"
 	exit 0
 fi
 [[ ${1:-} == corrupt ]] || exit 2

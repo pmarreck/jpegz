@@ -128,17 +128,22 @@ if [[ -n $cr ]]; then
 	about=$("$cr" --about 2>/dev/null | head -n 1 || true)
 fi
 case $about in
-	"corruption-reader 0."[7-9]*|"corruption-reader "[1-9]*) ;;
+	# 0.9 (ac7a80b) adds WAT locators, which jpeg_huffman_byte uses.
+	"corruption-reader 0.9"*|"corruption-reader 0."[1-9][0-9]*|"corruption-reader "[1-9]*) ;;
 	*)
 		reader=$(nix build "$root/tools/coverage" --no-link --print-out-paths 2>/dev/null)/bin/corruption-reader
 		if [[ ! -x $reader ]]; then
-			echo "corruption-coverage: need corruption-reader 0.7 or newer (consumer CLI). PATH has: ${about:-none}" >&2
+			echo "corruption-coverage: need corruption-reader 0.9 or newer (consumer CLI with WAT locators). PATH has: ${about:-none}" >&2
 			echo "corruption-coverage: nix build $root/tools/coverage failed or is not locked." >&2
 			exit 2
 		fi
 		cr=$reader
 		;;
 esac
+
+# Project profiles (tools/coverage/profiles/PROVENANCE.md) beside the
+# built-in ones.
+export CORRUPTION_READER_PROFILES=${CORRUPTION_READER_PROFILES:-$root/tools/coverage/profiles}
 
 command -v timeout >/dev/null 2>&1 || { echo "corruption-coverage: timeout is not on PATH" >&2; exit 2; }
 

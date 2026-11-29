@@ -1,0 +1,2 @@
+{ "profile": 1, "name": "jpeg_huffman_byte", "description": "One byte of one Huffman table in a JPEG's main image (never its EXIF thumbnail), changed to another value: the WAT locator in jpeg_huffman_table.wat picks the table and its counts or symbols, then one byte of that region takes new noise",
+  "root": { "chain": [ { "kind": "wat", "use": "jpeg_huffman_table" }, { "kind": "scatter", "unit": "bytes", "count": 1 }, { "op": "noise", "must_change": true } ] } }
