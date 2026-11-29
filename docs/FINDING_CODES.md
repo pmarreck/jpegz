@@ -25,7 +25,7 @@ coordinator approved codes before 2026-11-06).
 | 8 | `extraneous_bytes_before_marker` | jpegz | Assigned by jpegz before the shared registry | 3c19849 (2026-05-15) |
 | 9 | `entropy_fill_bytes` | jpegz | Assigned by jpegz before the shared registry | d44b558 (2026-05-22) |
 | 10 | `unrecognized_container` | jpegz | No approval record found | a94b102 (2026-08-10) |
-| 11 | `missing_sof` | jpegz | validate approval, 2026-11-29 | this commit (2026-11-29) |
+| 11 | `missing_sof` | jpegz | validate approval, 2026-11-29 | 3f9ddec (2026-11-29) |
 | 50 | `invalid_sof_precision` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 51 | `huffman_table_corrupt` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
 | 52 | `quantization_table_corrupt` | jpegz | Assigned by jpegz before the shared registry | 6629e2b (2026-05-04) |
