@@ -180,6 +180,16 @@ test "JPEG-LS malformed mapping tables are FAIL 126 with one token per rule" {
             std.debug.print("{s}: offset {?d} detail {s}\n", .{ c.token, f.offset, f.detail.? });
             return error.TestUnexpectedResult;
         }
+        if (std.mem.eql(u8, c.token, "entries")) {
+            // A tolerant decode keeps the samples, unmapped: the short
+            // table is never consulted (mapping through it would index
+            // past its 200 entries).
+            try std.testing.expectError(error.BackendError, jpegz.decode(allocator, c.data));
+            var sink = jpegz.FindingsSink.init(allocator);
+            defer sink.deinit();
+            var image = try jpegz.decodeWithOptions(allocator, c.data, .{ .lenient = true, .findings_sink = &sink });
+            image.deinit(allocator);
+        }
     }
 }
 

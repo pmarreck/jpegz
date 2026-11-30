@@ -196,3 +196,25 @@ test "tolerant JPEG-LS restart boundaries: resync on a wrong RSTm, stop at a mis
         try std.testing.expectEqual(@as(usize, 1), missing);
     }
 }
+
+test "tolerant JPEG-LS: a scan naming an unspecified mapping table decodes unmapped" {
+    const allocator = std.testing.allocator;
+    // The CharLS fixture maps index i to 255 - i (TID 1); Tmi 2 names no
+    // table. Its unmapped samples are the indices the scan codes.
+    const src = @embedFile("fixtures/jpegls_16x16_gray8_mapping.jls");
+    const data = try allocator.dupe(u8, src);
+    defer allocator.free(data);
+    try std.testing.expectEqual(@as(u8, 1), data[284]);
+    data[284] = 2;
+    try std.testing.expectError(error.BackendError, jpegz.decode(allocator, data));
+    var mapped = try jpegz.decode(allocator, src);
+    defer mapped.deinit(allocator);
+    var sink = jpegz.FindingsSink.init(allocator);
+    defer sink.deinit();
+    var image = try jpegz.decodeWithOptions(allocator, data, .{ .lenient = true, .findings_sink = &sink });
+    defer image.deinit(allocator);
+    for (mapped.pixels, image.pixels) |m, u| try std.testing.expectEqual(255 - m, u);
+    try std.testing.expectEqual(@as(usize, 1), sink.items().len);
+    try std.testing.expectEqual(jpegz.FindingCode.jpegls_mapping_table_undefined, sink.items()[0].code);
+    try std.testing.expectEqual(@as(?u64, 284), sink.items()[0].offset);
+}

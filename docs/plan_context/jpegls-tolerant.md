@@ -70,3 +70,28 @@ tables. Some of these are header damage that leaves no decodable picture.
 Prerequisite, done: src/decode/jpegls.zig (1,340 code lines) was split
 into markers, mapping and scan modules with no behavior change (e02ea9f);
 the scan reporting and tolerance state live in jpegls_report.zig.
+
+## Triage of the stops left after the tolerant mode (2026-11-29 evening)
+
+Traced to the first error site with a Debug build:
+
+- **Undefined or invalid mapping table (5).** The scan's samples decode;
+  only the lookup is missing. Tolerant decoding now records the FAIL (124,
+  or 126 for a table of the wrong size) and returns the samples unmapped,
+  for every component of the scan, consulting no table.
+- **Scan headers (34): an SOS Cs that the SOF does not declare (17), an SOS
+  length too short or past the data (9), Ns of 0 or above 4 (8).** All 34
+  are single-scan frames, so skipping the scan, as the DCT paths do, would
+  only turn "no picture" into an all-zero one. Not built. It would matter
+  for a frame with one scan per component (ILV 0), where the other
+  components survive; build it when such a case turns up.
+- **Routing (16).** A mutated marker byte became a T.81 SOFn before the
+  SOF55, so the JPEG-LS walk declines (by design, so that T.81 files route
+  correctly) and the baseline decoder fails. The marker is what the file
+  now claims; left alone.
+- **Header damage with no decodable data (the rest).** EOI before any SOS
+  after a damaged length sent the walk past the scan (10), header segments
+  past the end of the data (8), unsupported or damaged SOF precision (15),
+  LSE damage (4), and SOF damage. Left alone.
+- **Invalid LSE thresholds (3, FAIL 121).** Decoding with parameters
+  outside T.87 C.2.4.1.1 risks out-of-range samples, so these stay a stop.

@@ -334,7 +334,14 @@ pub fn decodeWithOptions(
                     if (options.findings_sink) |sink| sink.emitExact(.fail, .jpegls_context_table_invalid, @intCast(at), @tagName(which)) catch return error.OutOfMemory;
                     return error.BackendError;
                 };
-                if (scan.mapping_table) try checkMapping(&scan, &tables, preset, frame.?.P, options.findings_sink);
+                if (scan.mapping_table) checkMapping(&scan, &tables, preset, frame.?.P, options.findings_sink) catch |err| {
+                    // Tolerant decoding (owner, 2026-11-28): the scan's
+                    // samples still decode. With the fault recorded, they
+                    // stay unmapped (the indices the scan codes), for every
+                    // component of the scan; no table is consulted.
+                    if (!options.lenient or err != error.BackendError) return err;
+                    scan.mapping_table = false;
+                };
                 if (subsampled(&frame.?)) {
                     // T.87 C.2.3: sample interleave only for components of
                     // equal size; otherwise the scan has no specified decode
