@@ -289,6 +289,25 @@ name and loses no true name in either run (320 and 306). Lowering the
 floor to 5 as well would name 36 and 34 more true cases at zero false;
 that is validate's decision.
 
+### Third run, pre-registered (validate's condition, 2026-11-29)
+
+Validate approved floor 6 with w = 8 (ccd4deb) and made floor 5 with
+w = 8 conditional on a third held-out run, frozen in advance. Recorded
+here, and pushed, before the run:
+
+- **Rule:** ccd4deb's scan-end logic (read weight
+  `scan_end_read_weight = 8`) with `scan_end_floor = 5`. That one
+  constant is the only change, local candidate commit fb50520.
+- **Seeds, not used before:** false side 20261202, true side master
+  0x6a70656733.
+- **Fixed parameters:** the same six fixtures; the false side runs K = 2
+  to 10 and BURST 1 and 2, 200 rounds each (21,600 cases); the true side
+  runs the three profiles, 200 rounds each (3,600 cases).
+- **Decision:** zero false names ships floor 5 with w = 8. Any false
+  name keeps floor 6 with w = 8, and the case goes to validate. Either
+  way, the report gives the closest false and true clean-to-failing
+  ratios over all three runs.
+
 ## Reproduce
 
 ```sh
