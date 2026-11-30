@@ -22,6 +22,7 @@ Completed history: [plan log](docs/PLAN_LOG.md).
 
 ## Priority: dependency freshness
 
+- [ ] At the libjxlz pin that lands the validation depth report (tiers NONE/HEADERS/BOUNDS/DECODED, 8 unchecked-part bits; approved by jpegz 2026-11-30): add an optional depth to StrictValidationResult (null when the leaf does not report it), switch exhaustively on the tier and bit enums, report indeterminate when DECODED and decode_complete disagree or an unknown bit is set, and test Exif present (bit set), a clean file (DECODED, no bits), a frame-limited multi-frame file (BOUNDS) and the same file truncated later (HEADERS).
 - [x] Pin libjxlz to 826b07f1 (4e68dcd2 plus docs): its decoded-sample budget (max_decoded_samples, default 4 x max_pixels, counting samples held in reference and LF slots, jpegz's review point) bounds hostile JPEG XL headers before allocation; maps to the existing jxl_resource_limit, so no mapping change; 0 of 69 JPEG XL reports change (done 2026-11-30 01:00 EST).
 - [ ] Determine which terminal layer owns copy mode on a remote SSH session and document client-side clipboard routing; client terminal and activation shortcut requested, settings unchanged.
 - [ ] Keep the non-luma-dominant sampling packet held; do not retry that research or edit the decoder for it without new direction.
