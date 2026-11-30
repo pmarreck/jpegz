@@ -36,6 +36,18 @@ pub const persist_bytes = 16 * 1024;
 /// table-damage cases were still named exactly (docs/measurements/
 /// huffman-table-damage-2026-11-29.md).
 pub const scan_end_floor = 6;
+
+/// A scan-end edit is named only when the intervals that decode cleanly
+/// with the file's tables and read its entries number at most this many
+/// times the failing intervals that do. An edit nearly every clean
+/// interval reads, and that explains only a few failures, is a chance fit
+/// (resynchronization lets misread intervals end cleanly). Over the
+/// 21,600 + 3,600 sweep, and again on held-out seeds, true names read
+/// at most 7.8 clean intervals per failing one, and false names at least
+/// 9.5 (docs/measurements/huffman-table-damage-2026-11-29.md). The held-out
+/// run found one false name at floor 6 with no weight; this removes it,
+/// losing no true name in either run.
+pub const scan_end_read_weight = 8;
 const ring_len = 1024;
 
 pub const Class = repair_mod.Class;
@@ -177,6 +189,8 @@ pub const SectionWatch = struct {
         // The edit must hold over the whole scan: every interval that ends
         // in an RST decodes cleanly with it, the failing ones and the rest.
         if (r.intervals == 0 or r.fit < r.intervals) return;
+        const reads = repair_mod.readCounts(data, scan_at, l.*, r);
+        if (reads[0] > scan_end_read_weight * reads[1]) return;
         try self.reportRepairAs(.scan_end, sink, r, data, scan_at);
     }
 

@@ -424,6 +424,38 @@ pub fn search(data: []const u8, scan_at: usize, layout: Layout, failing: []const
     return r;
 }
 
+/// With the file's own tables, how many of the scan's intervals that end
+/// in an RST read the entries `r` edits (either entry of a swap): those
+/// that decode cleanly, then those that fail. An interval reads an entry
+/// when its decode looks up that entry's code before it ends or faults.
+pub fn readCounts(data: []const u8, scan_at: usize, layout: Layout, r: Repair) [2]usize {
+    var books: Books = .{ .{ .{}, .{}, .{}, .{} }, .{ .{}, .{}, .{}, .{} } };
+    for (layout.blocks[0..layout.n_blocks]) |blk| {
+        if (layout.kind != .ac_first and !books[0][blk.dc].loaded) {
+            books[0][blk.dc] = Codebook.load(data, tableRange(data, scan_at, .{ .class = .dc, .id = blk.dc }) orelse return .{ 0, 0 });
+        }
+        if ((layout.kind == .sequential or layout.kind == .ac_first) and !books[1][blk.ac].loaded) {
+            books[1][blk.ac] = Codebook.load(data, tableRange(data, scan_at, .{ .class = .ac, .id = blk.ac }) orelse return .{ 0, 0 });
+        }
+    }
+    var counts: [2]usize = .{ 0, 0 };
+    var start = scan_at;
+    while (true) {
+        const m = markerAt(data, start);
+        if (m + 1 >= data.len or !isRst(data[m + 1])) break;
+        var rec: Recorder = .{};
+        const ok = clean(data, start, &layout, &books, &rec);
+        const seen = &rec.seen[@intFromEnum(r.table.class)][r.table.id];
+        const reads = switch (r.edit) {
+            .set => |e| seen[e.index],
+            .swap => |e| seen[e.index[0]] or seen[e.index[1]],
+        };
+        if (reads) counts[if (ok) 0 else 1] += 1;
+        start = m + 2;
+    }
+    return counts;
+}
+
 /// The passing edits ranked as they are found, by the scan's intervals
 /// each fails to decode: the best so far, the edits that tie it, and a
 /// count of the worse. A later edit replaces the best only by fitting

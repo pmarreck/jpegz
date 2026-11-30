@@ -7,8 +7,10 @@
 //! finding names the table and the edit. With fewer failures, an edit that
 //! happens to parse damaged entropy data cleanly is too likely, so nothing
 //! is named: over 21,600 cases of entropy-only damage, a floor of two
-//! failed intervals drew 289 false names and a floor of six none
-//! (docs/measurements/huffman-table-damage-2026-11-29.md).
+//! failed intervals drew 289 false names and a floor of six none. Nor is
+//! an edit that nearly every clean interval reads, against few failing
+//! ones (more than 8 to 1), which held-out seeds showed can fit by chance
+//! even at six failures (docs/measurements/huffman-table-damage-2026-11-29.md).
 
 const std = @import("std");
 const jpegz = @import("jpegz");
@@ -111,6 +113,29 @@ test "an edit that leaves other intervals failing is not named" {
     const edits = [_][3]u16{
         .{ 898, 0x8A, 0xDC },  .{ 1127, 0x44, 0x48 }, .{ 1480, 0xE3, 0x46 },
         .{ 1578, 0xD2, 0xAA }, .{ 1812, 0x91, 0x67 }, .{ 2023, 0x27, 0x4F },
+    };
+    const data = try allocator.dupe(u8, dri4);
+    defer allocator.free(data);
+    for (edits) |e| {
+        try std.testing.expectEqual(@as(u8, @intCast(e[1])), data[e[0]]);
+        data[e[0]] = @intCast(e[2]);
+    }
+    var sink = try findings(allocator, data);
+    defer sink.deinit();
+    try std.testing.expect(try scanEndFinding(sink.items()) == null);
+}
+
+test "an edit that nearly every clean interval reads is not named, even past the floor" {
+    // Entropy-only damage, tables intact (held-out false-attribution case:
+    // seed 20261130, one byte in each of eight intervals, round 123). Six
+    // intervals fail. Swapping AC 0's symbols 0x01 and 0x02 makes them and
+    // every other interval decode cleanly, yet 57 clean intervals read
+    // those entries against 6 failing ones (9.5 to 1): a chance fit, not
+    // named.
+    const allocator = std.testing.allocator;
+    const edits = [_][3]u16{
+        .{ 1353, 0x51, 0x5C }, .{ 1388, 0x58, 0x98 }, .{ 1453, 0xDA, 0x6B }, .{ 1746, 0x52, 0xC5 },
+        .{ 1781, 0xE8, 0x45 }, .{ 2080, 0x47, 0x3A }, .{ 2191, 0x22, 0xEC }, .{ 2229, 0xC0, 0x65 },
     };
     const data = try allocator.dupe(u8, dri4);
     defer allocator.free(data);

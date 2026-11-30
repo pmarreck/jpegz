@@ -239,6 +239,56 @@ In all: 320 of 3,600 table-damage cases are named exactly at the scan's
 end. Before this work, the stop alone named the byte in 10 of 600 random
 single-byte cases.
 
+## Fourth pass: weighting an edit by who reads it
+
+The refinement left open above, now measured. For a named edit, count
+the scan's intervals that end in an RST and read its entries under the
+file's own tables (either entry of a swap): `clean` ones and `failing`
+ones. Keep the name only when `clean <= w * failing`. An experiment build
+logged both counts for every name with the floor lowered to 2, so one
+sweep gives every floor and weight. With w = inf it reproduced the table
+above exactly.
+
+The same 21,600 + 3,600 sweep (false / true exact names):
+
+| floor | w = 0.5 | w = 1 | w = 2 | w = 4 | w = 8 | w = inf |
+|---|---|---|---|---|---|---|
+| 4 | 0/264 | 1/318 | 1/352 | 1/372 | 1/379 | 10/379 |
+| 5 | 0/258 | 0/309 | 0/340 | 0/354 | 0/356 | 4/356 |
+| 6 | 0/243 | 0/283 | 0/309 | 0/319 | 0/320 | 0/320 |
+
+At floor 5, the true names read at most 7.8 clean intervals per failing
+one (median 0.07). The four false names read 58 against 5 (11.6). Floor
+5 with w = 8 was then fixed as the candidate before a held-out run: the
+same fixtures and profiles with new seeds (20261130 for the false side,
+0x6a70656731 for the true side):
+
+| floor | w = 0.5 | w = 1 | w = 2 | w = 4 | w = 8 | w = inf |
+|---|---|---|---|---|---|---|
+| 4 | 2/256 | 2/307 | 2/340 | 2/354 | 2/363 | 9/363 |
+| 5 | 0/245 | 0/293 | 0/324 | 0/335 | 0/340 | 2/340 |
+| 6 | 0/230 | 0/270 | 0/296 | 0/304 | 0/306 | **1**/306 |
+
+**The shipped rule (floor 6, no weight) drew a false name on the held-out
+seeds**: `baseline_128x128_dri4.jpg` with one byte changed in each of
+eight intervals (round 123), tables intact. Six intervals fail, and
+swapping AC 0's symbols 0x01 and 0x02 makes every interval decode
+cleanly. It is the same chance fit as the four at floor 5 above: 57 clean
+intervals read those entries against 6 failing (9.5 to 1).
+
+The candidate held: floor 5 with w = 8 drew 0 false names and 340 true,
+against floor 6's 1 false and 306 true. Over both runs: 0 false in
+43,200 entropy-only cases, and 696 of 7,200 true names, against 626 at
+floor 6. The margin is narrow: the largest true ratio is 7.8 in both
+runs, the smallest false one 9.5. A weight between them separates every
+case seen so far.
+
+**Shipped (fix):** the weight w = 8 at the existing floor of 6
+(`section_watch.scan_end_read_weight`). It removes the held-out false
+name and loses no true name in either run (320 and 306). Lowering the
+floor to 5 as well would name 36 and 34 more true cases at zero false;
+that is validate's decision.
+
 ## Reproduce
 
 ```sh
