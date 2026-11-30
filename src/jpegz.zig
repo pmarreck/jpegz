@@ -224,6 +224,22 @@ pub const DecodeOptions = struct {
     /// failure finding: a skipped scan gets the validator's code and exact
     /// offset for its header fault, a dependent skip INFO scan_not_judged.
     ///
+    /// The same rule holds on the other paths, each fault still reported:
+    ///   - A sequential scan naming a Huffman table no DHT defines is
+    ///     skipped, and its blocks stay zero. Data that ends after a scan
+    ///     with no marker keeps the picture, and an EOB run past a
+    ///     progressive scan's last block abandons that scan.
+    ///   - Arithmetic frames abandon a faulting interval as above. They
+    ///     also resync on a damaged marker start, ignore a DAC entry that
+    ///     names no valid destination, and skip a SOF9 scan with an
+    ///     invalid header.
+    ///   - Lossless (SOF3): an abandoned interval reconstructs with zero
+    ///     differences.
+    ///   - JPEG-LS: an abandoned interval's samples are predicted from
+    ///     their neighbors by the MED predictor alone, and decoding
+    ///     resumes after the next restart marker. A scan whose mapping
+    ///     table is undefined or invalid decodes unmapped.
+    ///
     /// Pick `true` for thumbnail generators, image viewers, and
     /// best-effort format converters. Validation consumers should use
     /// `validateAny` to classify damage reported during recovery.

@@ -8,9 +8,10 @@ const bitstream = @import("jpegls_bitstream");
 const findings_mod = @import("findings.zig");
 const Error = errors.DecodeError;
 
-/// Entropy faults a scan decoder can hit. `decodeWithOptions` turns each
-/// into a FAIL finding (validate rulings 2026-11-21) via the exhaustive
-/// `faultFinding` and returns `BackendError`; decoding stops there.
+/// Entropy faults a scan decoder can hit. Each becomes a FAIL finding
+/// (validate rulings 2026-11-21) via the exhaustive `faultFinding`. A
+/// strict decode then returns `BackendError`; a tolerant one abandons the
+/// rest of the restart interval and goes on (`Tolerance`).
 pub const ScanFault = error{ GolombCodeInvalid, RunModeInvalid, RestartMissing, RestartUnexpected };
 pub const ScanError = Error || ScanFault;
 

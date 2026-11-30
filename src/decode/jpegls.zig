@@ -152,11 +152,10 @@ fn decodeScanReported(
 }
 
 /// Caller-supplied knobs. Mirrors `baseline.DecodeOptions` shape so the
-/// dispatcher can pass through a `FindingsSink` uniformly. The only
-/// emit site in v1 JPEG-LS is the marker walker's extraneous-bytes
-/// tolerance; entropy decode itself never early-returns on
-/// `marker_seen` (the codec consumes a fixed pixel count and gets
-/// zero-padded bits past the end, T.87 §A.5.3).
+/// dispatcher can pass through a `FindingsSink` and `lenient` uniformly.
+/// Entropy decode never early-returns on `marker_seen`: the codec consumes
+/// a fixed sample count and gets zero-padded bits past the end (T.87
+/// A.5.3), which `ScanReport` reports as truncation.
 pub const DecodeOptions = struct {
     findings_sink: ?*findings_mod.FindingsSink = null,
     /// Apply mapping tables to the output (T.87 clause 7). Validation
