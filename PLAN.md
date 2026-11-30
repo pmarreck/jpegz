@@ -62,6 +62,7 @@ Completed history: [plan log](docs/PLAN_LOG.md).
 
 ## Build and CLI
 
+- [ ] Binary-cache readiness: on aarch64-darwin, pin the Zig CPU with `zigTargetFlag = if zigTarget == null then "-Dcpu=baseline" else "-Dtarget=${zigTarget}";` (flake.nix:62; Zig 0.16 baseline for aarch64 macOS is apple_m1). Today darwin builds use the build Mac's CPU. Blocked on a Mac to verify: nix build of packages and checks.aarch64-darwin.test pass and `nix derivation show` carries the flag. x86_64-linux CI outputs are already baseline (qemu64 run identical, -Dcpu=native control SIGILLs; audit reply to the orchestrator 2026-11-29).
 - [ ] Add U5b progress controls and pure timestamp-injected rendering; verify rendered output with Peter and test terminal/width degradation.
 
 ## Deferred
