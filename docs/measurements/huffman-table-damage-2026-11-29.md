@@ -308,6 +308,40 @@ here, and pushed, before the run:
   way, the report gives the closest false and true clean-to-failing
   ratios over all three runs.
 
+### Third run, result: floor 5 with w = 8 ships
+
+The frozen candidate (fb50520) on the registered seeds: **0 false names,
+365 true exact names**. A logging build (floor 2, no weight, read counts
+in the detail) on the same seeds reproduces that count and gives the
+full table:
+
+| floor | w = 0.5 | w = 1 | w = 2 | w = 4 | w = 8 | w = inf |
+|---|---|---|---|---|---|---|
+| 4 | 1/274 | 1/334 | 1/363 | 1/384 | 1/399 | 14/399 |
+| 5 | 0/261 | 0/318 | 0/342 | 0/360 | 0/365 | 4/365 |
+| 6 | 0/245 | 0/291 | 0/312 | 0/330 | 0/330 | **1**/330 |
+
+Floor 6 with no weight drew another false name here, the same 57-to-6
+chance fit. Over all three runs, at floor 5:
+
+| run | true names | largest true ratio | false names without the weight | smallest false ratio |
+|---|---|---|---|---|
+| first | 356 | 7.80 | 4 | 11.60 (58/5) |
+| held-out | 340 | 7.80 | 2 | 9.50 (57/6) |
+| third | 365 | 7.80 | 4 | 9.50 (57/6) |
+
+The largest true ratio is the same case shape in every run: the
+progressive fixture's DC table, a first-symbol edit read by 39 clean
+intervals against 5 failing. The weight of 8 sits between 7.8 and 9.5.
+The margin is narrow, so a weight between those two values separates
+every case seen, but one just outside the sampled shapes could cross it.
+
+With both rules, 64,800 entropy-only cases drew no false name, and
+1,061 of 10,800 table-damage cases were named exactly, against 956 at
+floor 6 with or without the weight (without it, floor 6 drew 2 false
+names).
+Validate's condition is met, and floor 5 with w = 8 ships.
+
 ## Reproduce
 
 ```sh

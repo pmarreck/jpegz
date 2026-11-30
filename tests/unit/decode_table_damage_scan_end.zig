@@ -1,16 +1,16 @@
 //! Sparse damage to a Huffman table, named at the scan's end (validate,
 //! 2026-11-29). A damaged code that few blocks use fails too few restart
 //! intervals to stop the scan, so the scan decodes to its end with a fault
-//! for each failing interval. When at least six intervals failed, the
+//! for each failing interval. When at least five intervals failed, the
 //! repair search runs over the whole scan. When one edit makes every
 //! failing interval decode cleanly and keeps every other one clean, one
 //! finding names the table and the edit. With fewer failures, an edit that
 //! happens to parse damaged entropy data cleanly is too likely, so nothing
-//! is named: over 21,600 cases of entropy-only damage, a floor of two
-//! failed intervals drew 289 false names and a floor of six none. Nor is
-//! an edit that nearly every clean interval reads, against few failing
-//! ones (more than 8 to 1), which held-out seeds showed can fit by chance
-//! even at six failures (docs/measurements/huffman-table-damage-2026-11-29.md).
+//! is named. Nor is an edit that nearly every clean interval reads,
+//! against few failing ones (more than 8 to 1): such an edit can fit by
+//! chance even at six failures. With both rules, three runs of 21,600
+//! entropy-only cases each drew no false name
+//! (docs/measurements/huffman-table-damage-2026-11-29.md).
 
 const std = @import("std");
 const jpegz = @import("jpegz");
@@ -86,20 +86,42 @@ test "sparse damage to a DC table is named at the scan's end" {
     try std.testing.expectEqual(@as(?u64, 127), f.offset);
 }
 
-test "with fewer than six failed intervals no table is named" {
-    // Swapping AC 0's bytes 172 and 173 fails 5 intervals. A floor of five
-    // named AC 0's byte 173, but at five failed intervals a chance fit is
-    // still too likely to name anything.
+test "with fewer than five failed intervals no table is named" {
+    // Swapping DC 0's bytes 125 and 130 (symbols 2 and 7) fails 4
+    // intervals: below the floor, a chance fit is too likely to name
+    // anything, so nothing is named.
+    const allocator = std.testing.allocator;
+    const data = try swapped(allocator, gray, 125, 0x02, 130, 0x07);
+    defer allocator.free(data);
+    var sink = try findings(allocator, data);
+    defer sink.deinit();
+    try std.testing.expect(try scanEndFinding(sink.items()) == null);
+    // One FAIL at each failing interval's boundary (pad bits or entropy).
+    var fails: usize = 0;
+    for (sink.items()) |f| fails += @intFromBool(f.severity == .fail);
+    try std.testing.expectEqual(@as(usize, 4), fails);
+}
+
+test "at five failed intervals the table is named, when few clean intervals read the edit" {
+    // Swapping AC 0's bytes 172 and 173 fails 5 intervals. Under the file's
+    // tables, the edit's entry is read by few clean intervals against the 5
+    // failing ones, so AC 0 and byte 173 are named, the true value 0x71
+    // among those that fit.
     const allocator = std.testing.allocator;
     const data = try swapped(allocator, gray, 172, 0x22, 173, 0x71);
     defer allocator.free(data);
     var sink = try findings(allocator, data);
     defer sink.deinit();
-    try std.testing.expect(try scanEndFinding(sink.items()) == null);
+    const f = (try scanEndFinding(sink.items())) orelse return error.TestExpectedScanEndFinding;
+    try std.testing.expectEqual(@as(?u64, 173), f.offset);
+    try expectContains(f.detail.?, "5 of the scan's 63 restart intervals that end in an RST did not decode correctly");
+    try expectContains(f.detail.?, "one edit to canonical Huffman table AC 0");
+    try expectContains(f.detail.?, "reading byte 173 (symbol 17) as");
+    try expectContains(f.detail.?, "0x71");
     // Each failing interval runs out of data under the swapped codes: one
     // premature end each (a WARN from the decoder; validation reports FAIL).
     var ends: usize = 0;
-    for (sink.items()) |f| ends += @intFromBool(f.code == .insufficient_data);
+    for (sink.items()) |item| ends += @intFromBool(item.code == .insufficient_data);
     try std.testing.expectEqual(@as(usize, 5), ends);
 }
 

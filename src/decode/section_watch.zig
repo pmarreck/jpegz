@@ -29,24 +29,23 @@ pub const fail_threshold = 13;
 /// flash page (4 KiB) is shorter.
 pub const persist_bytes = 16 * 1024;
 /// Failed intervals a scan the evidence did not stop must have before the
-/// scan-end search may name a table (validate, 2026-11-29). With fewer, a
-/// table edit that happens to parse damaged entropy data cleanly is too
-/// likely: over 21,600 cases of entropy-only damage, the false names fell
-/// from 289 at a floor of 2 to 58, 10, 4 and none at 6, while 320 of 3,600
-/// table-damage cases were still named exactly (docs/measurements/
+/// scan-end search may name a table (validate, 2026-11-29: 6, then 5 with
+/// `scan_end_read_weight` after a frozen held-out run). With fewer, a table
+/// edit that happens to parse damaged entropy data cleanly is too likely:
+/// at a floor of 4, a false name read by 3 clean intervals against 4
+/// failing passes any useful weight (docs/measurements/
 /// huffman-table-damage-2026-11-29.md).
-pub const scan_end_floor = 6;
+pub const scan_end_floor = 5;
 
 /// A scan-end edit is named only when the intervals that decode cleanly
 /// with the file's tables and read its entries number at most this many
 /// times the failing intervals that do. An edit nearly every clean
 /// interval reads, and that explains only a few failures, is a chance fit
-/// (resynchronization lets misread intervals end cleanly). Over the
-/// 21,600 + 3,600 sweep, and again on held-out seeds, true names read
+/// (resynchronization lets misread intervals end cleanly). Over three
+/// runs of the 21,600 + 3,600 sweep with different seeds, true names read
 /// at most 7.8 clean intervals per failing one, and false names at least
-/// 9.5 (docs/measurements/huffman-table-damage-2026-11-29.md). The held-out
-/// run found one false name at floor 6 with no weight; this removes it,
-/// losing no true name in either run.
+/// 9.5 (docs/measurements/huffman-table-damage-2026-11-29.md). Without the
+/// weight, two of those runs drew a false name even at floor 6.
 pub const scan_end_read_weight = 8;
 const ring_len = 1024;
 
