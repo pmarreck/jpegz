@@ -7,6 +7,7 @@ const huffman = @import("../decode/huffman.zig");
 const baseline = @import("../decode/baseline.zig");
 const jpeg_markers = @import("../decode/jpeg_markers.zig");
 const jpegls = @import("../decode/jpegls.zig");
+const jls_header = @import("../decode/jpegls_scan_header.zig");
 const sf = @import("../decode/scan_fault.zig");
 const types = @import("../jpegz.zig");
 
@@ -174,6 +175,19 @@ pub fn onSos(w: *Walk, s: Seg) Allocator.Error!void {
             if (seg_len != 6 + @as(usize, ns) * 2) {
                 try addExactFinding(&w.report, w.allocator, .bad_marker_length, pos, sf.text.seq_length_invalid);
             }
+        }
+    }
+    // JPEG-LS scan headers (T.87 C.2.3 and A.2; validate, 2026-11-29): Ns,
+    // the length, repeated or already coded selectors, and ILV 0 with
+    // Ns != 1, named as the tolerant decoder names them. An undeclared
+    // selector is left to the shared check below.
+    if (w.seen_sof and w.report.variant == .jpegls and w.sof_component_count != 0) {
+        const frame: jls_header.Frame = .{ .nf = w.sof_component_count, .declared = &w.sof_comp_ids, .coded = &w.jls_coded };
+        if (jls_header.diagnose(w.data, pos, frame, false)) |f| {
+            try addFinding(&w.report, w.allocator, .fail, f.code, f.offset, f.detail());
+            w.report.findings.items[w.report.findings.items.len - 1].offset_is_exact = f.exact;
+        } else if (jls_header.ilv0Component(w.data, pos)) |cs| {
+            if (w.sof_comp_ids[cs]) w.jls_coded[cs] = true;
         }
     }
     // Validate scan component selectors (Cs) reference SOF-declared

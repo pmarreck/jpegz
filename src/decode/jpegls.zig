@@ -23,6 +23,8 @@ const jls_mapping = @import("jpegls_mapping.zig");
 const jls_markers = @import("jpegls_markers.zig");
 const jls_scan = @import("jpegls_scan.zig");
 const jls_report = @import("jpegls_report.zig");
+const jls_header = @import("jpegls_scan_header.zig");
+const scan_fault = @import("scan_fault.zig");
 pub const ComponentInfo = jls_markers.ComponentInfo;
 pub const Derivation = jls_markers.Derivation;
 pub const FrameInfo = jls_markers.FrameInfo;
@@ -89,8 +91,13 @@ fn interleavePlanes(allocator: Allocator, frame: *const FrameInfo, planes: *cons
     const samples: usize = @as(usize, frame.width) * frame.height;
     const pixels = try allocator.alloc(u8, samples * nc * bytes);
     errdefer allocator.free(pixels);
+    // A component whose scan was skipped is zero.
+    for (planes[0..nc]) |plane| if (plane == null) {
+        @memset(pixels, 0);
+        break;
+    };
     for (0..nc) |c| {
-        const plane = planes[c].?.pixels;
+        const plane = (planes[c] orelse continue).pixels;
         for (0..samples) |i| {
             @memcpy(pixels[(i * nc + c) * bytes ..][0..bytes], plane[i * bytes ..][0..bytes]);
         }
@@ -174,7 +181,39 @@ pub const DecodeOptions = struct {
     /// predicted from their neighbors (`jpegls_report.Tolerance`); decoding
     /// resumes after the next RSTm. False: the first fault stops the decode.
     lenient: bool = false,
+    /// SOS marker offsets of scans whose headers the marker walk reported
+    /// invalid (validate, 2026-11-29). They are skipped without a second
+    /// finding, and the other scans decode; a skipped component is zero.
+    skip_scans: []const u64 = &.{},
 };
+
+/// The first header fault of the scan whose length field is at `pos`
+/// (`jpegls_scan_header`), with the components that earlier ILV 0 scans
+/// decoded counted as coded.
+fn headerFault(data: []const u8, pos: usize, frame: *const FrameInfo, planes: *const [4]?types.Image) ?jls_header.Fault {
+    var declared = [_]bool{false} ** 256;
+    var coded = [_]bool{false} ** 256;
+    for (frame.components[0..frame.num_components], 0..) |c, ci| {
+        declared[c.id] = true;
+        if (planes[ci] != null) coded[c.id] = true;
+    }
+    return jls_header.diagnose(data, pos, .{ .nf = frame.num_components, .declared = &declared, .coded = &coded }, true);
+}
+
+/// The error a skipped scan's header would have stopped a decode with.
+fn sosError(data: []const u8, pos: usize, frame: *const FrameInfo) Error {
+    var f = frame.*;
+    _ = parseSos(data, pos, &f) catch |err| return err;
+    return error.InvalidMarker;
+}
+
+/// The frame's end after skipped scans: the planes that ILV 0 scans
+/// decoded, with each skipped component zero; with none decoded, the first
+/// skipped scan's error stands.
+fn afterSkips(allocator: Allocator, frame: *const FrameInfo, planes: *const [4]?types.Image, planes_done: usize, err: Error) Error!types.Image {
+    if (planes_done == 0) return err;
+    return interleavePlanes(allocator, frame, planes);
+}
 
 /// Every component plane at its own size: subsampled frames decode into
 /// planes, others are de-interleaved. The caller frees each plane.
@@ -238,6 +277,8 @@ pub fn decodeWithOptions(
     var tables: [256]?MappingTable = @splat(null);
     defer for (&tables) |*slot| if (slot.*) |*table| table.bytes.deinit(allocator);
     var mapping_tail: ?MappingTail = null;
+    // The first skipped scan's error, once a scan has been skipped.
+    var skip_err: ?Error = null;
 
     while (pos + 1 < data.len) {
         const skip_start = pos;
@@ -259,7 +300,10 @@ pub fn decodeWithOptions(
         const marker = data[pos + 1];
         pos += 2;
         switch (marker) {
-            M_EOI => return error.TruncatedStream, // EOI before SOS — malformed
+            M_EOI => {
+                if (skip_err) |err| return afterSkips(allocator, &frame.?, &planes, planes_done, err);
+                return error.TruncatedStream; // EOI before SOS — malformed
+            },
             // T.81 SOFn markers — this isn't a JPEG-LS bitstream.
             // Bail out so the dispatcher tries the next path.
             0xC0...0xC3, 0xC5...0xCB, 0xCD...0xCF => return error.NotImplemented,
@@ -325,6 +369,18 @@ pub fn decodeWithOptions(
                 // T.87 C.2.2: a Y = 0 that no LSE ID 4 filled comes from a
                 // DNL immediately following the first scan.
                 if (frame.?.height == 0) frame.?.height = dnlLines(data, pos - 2) orelse return error.InvalidMarker;
+                // A scan with an invalid header (validate, 2026-11-29): one
+                // the walk listed is skipped silently, since the walk
+                // reported it; a tolerant decode records the fault itself.
+                // Either way the other scans decode.
+                const listed = std.mem.indexOfScalar(u64, options.skip_scans, pos - 2) != null;
+                const fault = if (options.lenient and !listed) headerFault(data, pos, &frame.?, &planes) else null;
+                if (listed or fault != null) {
+                    if (fault) |*f| scan_fault.emit(options.findings_sink, f) catch return error.OutOfMemory;
+                    if (skip_err == null) skip_err = sosError(data, pos, &frame.?);
+                    pos = jls_header.skipScan(data, pos) orelse data.len;
+                    continue;
+                }
                 var scan = try parseSos(data, pos, &frame.?);
                 scan.restart_interval = restart_interval;
                 pos += parseSegmentLength(data, pos);
@@ -391,6 +447,7 @@ pub fn decodeWithOptions(
             else => pos += parseSegmentLength(data, pos),
         }
     }
+    if (skip_err) |err| return afterSkips(allocator, &frame.?, &planes, planes_done, err);
     return error.TruncatedStream;
 }
 
@@ -492,6 +549,7 @@ comptime {
 
 // The modules split out of this file carry their own tests.
 test {
+    _ = jls_header;
     _ = jls_markers;
     _ = jls_mapping;
     _ = jls_scan;

@@ -82,9 +82,35 @@ Traced to the first error site with a Debug build:
 - **Scan headers (34): an SOS Cs that the SOF does not declare (17), an SOS
   length too short or past the data (9), Ns of 0 or above 4 (8).** All 34
   are single-scan frames, so skipping the scan, as the DCT paths do, would
-  only turn "no picture" into an all-zero one. Not built. It would matter
-  for a frame with one scan per component (ILV 0), where the other
-  components survive; build it when such a case turns up.
+  only turn "no picture" into an all-zero one. It matters for a frame with
+  one scan per component (ILV 0), where the other components survive;
+  built below.
+
+## Invalid JPEG-LS scan headers (validate ruling, 2026-11-29; built)
+
+The walk typed only an undeclared Cs. A bad Ns or length, a repeated
+selector and ILV 0 with Ns != 1 drew an offsetless generic FAIL from the
+codec check, and an overlong length read as entropy damage. Validate's
+rule: T.87 fixes the header's size (Ls = 6 + 2*Ns) and ILV 0 fixes Ns = 1,
+so name the field the others contradict, and claim exactness only when
+they do. Checked in order: Ns, Ls, component selectors, ILV.
+
+- `src/decode/jpegls_scan_header.zig` holds the one check, used by the
+  marker walk and by the tolerant decoder, so a skipped scan carries the
+  same finding either way.
+- A JPEG-LS scan whose header draws a FAIL is listed for skipping, as on
+  the T.81 paths: its FAILs do not block the codec check, the decoder
+  decodes past it (searching from the header's start, since a
+  contradicted length cannot locate the data), and the skipped component
+  is zero. When every scan is listed, the FAILs block as before.
+- Oracle: the T.87 conformance stream t8c0e0.jls (three ILV 0 scans),
+  with nine scan-2 header faults. Each is named at the field validate's
+  table gives, and components 1 and 3 decode exactly as in the intact
+  stream (tests/unit/validate_jpegls_scan_header.zig).
+- Sweep (101 fixtures, 5,000 mutants): 8 reports change, all single-scan
+  mutants with an invalid Ns, from an offsetless `bad_marker_length`
+  ("InvalidMarker") to `sos_component_mismatch` at the Ns byte. No
+  verdict changes.
 - **Routing (16).** A mutated marker byte became a T.81 SOFn before the
   SOF55, so the JPEG-LS walk declines (by design, so that T.81 files route
   correctly) and the baseline decoder fails. The marker is what the file

@@ -41,7 +41,7 @@ pub fn checkCodec(allocator: Allocator, data: []const u8, variant: Variant, sink
         // Subsampled planes are decoded and checked, then discarded.
         var planes: [4]?types.Image = .{ null, null, null, null };
         defer for (&planes) |*plane| if (plane.*) |*image| image.deinit(allocator);
-        var image = try @import("../decode/jpegls.zig").decodeWithOptions(allocator, data, .{ .findings_sink = sink, .map_samples = false, .planes = &planes, .lenient = true });
+        var image = try @import("../decode/jpegls.zig").decodeWithOptions(allocator, data, .{ .findings_sink = sink, .map_samples = false, .planes = &planes, .lenient = true, .skip_scans = skip_scans });
         image.deinit(allocator);
         return;
     }
@@ -142,10 +142,11 @@ pub fn shouldRunCodecCheck(variant: Variant) bool {
 /// Checks judged after the walk: scan-count findings, Huffman table bounds,
 /// the codec check and the missing-table findings.
 pub fn finish(w: *Walk) Allocator.Error!void {
-    // A sequential frame needs a decodable scan: when the walk listed every
-    // scan, their header FAILs block the codec check as before.
+    // A sequential or JPEG-LS frame needs a decodable scan: when the walk
+    // listed every scan, their header FAILs block the codec check as before.
     const sequential = w.report.variant == .baseline_huffman or w.report.variant == .extended_huffman;
-    if (sequential and w.skip_scans.items.len > 0 and w.skip_scans.items.len >= w.sos_count) {
+    const all_listed = w.skip_scans.items.len > 0 and w.skip_scans.items.len >= w.sos_count;
+    if ((sequential or w.report.variant == .jpegls) and all_listed) {
         w.nonblocking_fails -= w.skip_fails;
         w.skip_scans.clearRetainingCapacity();
     }

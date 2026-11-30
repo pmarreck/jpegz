@@ -240,6 +240,10 @@ pub const Walk = struct {
     skip_scans: std.ArrayList(u64) = .empty,
     // The FAILs those scans drew, all counted in nonblocking_fails.
     skip_fails: usize = 0,
+    // JPEG-LS components coded by ILV 0 scans whose headers are valid, for
+    // the repeated-component check (jpegls_scan_header).
+    jls_coded: [256]bool = [_]bool{false} ** 256,
+
     // Offsets of Adobe APP14 ColorTransform bytes outside 0..2 (finding 77),
     // judged after the walk, when the component count is known.
     adobe_undefined: std.ArrayList(usize) = .empty,

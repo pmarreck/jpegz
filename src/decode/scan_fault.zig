@@ -67,7 +67,7 @@ pub const Fault = struct {
         return self.buf[0..self.len];
     }
 
-    fn of(code: FindingCode, offset: usize, exact: bool, msg: []const u8) Fault {
+    pub fn of(code: FindingCode, offset: usize, exact: bool, msg: []const u8) Fault {
         var f = Fault{ .code = code, .offset = offset, .exact = exact };
         const n = @min(msg.len, f.buf.len);
         @memcpy(f.buf[0..n], msg[0..n]);
