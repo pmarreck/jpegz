@@ -15,6 +15,7 @@ const JxlOrigin = @import("facade_jxl_map.zig").JxlOrigin;
 const JxlDetail = @import("facade_jxl_map.zig").JxlDetail;
 const mapJxlFindingWithOrigin = @import("facade_jxl_map.zig").mapJxlFindingWithOrigin;
 const mapJxlFinding = @import("facade_jxl_map.zig").mapJxlFinding;
+const depth_mod = @import("facade_jxl_depth.zig");
 const detailText = @import("facade_jxl_map.zig").detailText;
 const jxlFailsRegardlessOfRecovery = @import("facade_jxl_map.zig").jxlFailsRegardlessOfRecovery;
 const JxlOptions = @import("facade_validation.zig").JxlOptions;
@@ -162,6 +163,12 @@ fn validateJxlWithFindings(
     };
     options.finding_callback = Collector.collect;
     options.finding_opaque = &collector;
+    // The achieved-depth report, written on every return; a caller's own
+    // target is honored and read back.
+    const DepthReport = libjxlz.ffi.decode.JxlValidationDepth;
+    var own_depth = DepthReport{ .struct_size = @sizeOf(DepthReport), .tier = .JXL_VALIDATION_DEPTH_NONE, .unchecked = 0 };
+    if (options.depth == null) options.depth = &own_depth;
+    const depth = options.depth.?;
 
     const leaf = libjxlz.validation.validate(data, options);
     if (collector.out_of_memory) return error.OutOfMemory;
@@ -174,6 +181,7 @@ fn validateJxlWithFindings(
     result.verdict = collector.verdict_state.finish(mapped);
     result.frames_validated = leaf.frames_validated;
     result.decode_complete = leaf.decode_complete != 0;
+    if (depth.struct_size >= @sizeOf(DepthReport)) depth_mod.apply(&result, depth_mod.map(depth.tier, depth.unchecked, leaf.decode_complete != 0));
     result.reported_finding_count = leaf.finding_count;
     result.reported_warning_count = leaf.warning_count;
     result.reported_observation_count = leaf.observation_count;

@@ -41,6 +41,9 @@ pub const ValidatorSource = facade.ValidatorSource;
 pub const ValidationFormat = facade.ValidationFormat;
 pub const StrictFinding = facade.StrictFinding;
 pub const StrictValidationResult = facade.StrictValidationResult;
+pub const DepthTier = facade.DepthTier;
+pub const ValidationDepth = facade.ValidationDepth;
+pub const JxlUncheckedPart = facade.JxlUncheckedPart;
 
 const core_types = @import("core/types.zig");
 pub const ColorSpace = core_types.ColorSpace;

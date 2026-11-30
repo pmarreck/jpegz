@@ -21,6 +21,7 @@ pub const validateJxl = @import("facade_jxl.zig").validateJxl;
 test {
     _ = @import("facade_jxl_map.zig");
     _ = @import("facade_jxl.zig");
+    _ = @import("facade_jxl_depth.zig");
 }
 
 /// Whether this build linked the JPEG XL validator. False only where Brotli is
@@ -156,6 +157,9 @@ pub const StrictValidationResult = struct {
     /// Leaf-reported decode state. Null means that leaf version did not expose
     /// the field, rather than guessing completion from its aggregate verdict.
     decode_complete: ?bool = null,
+    /// How far the leaf's validation got. Null when the leaf does not report
+    /// it, or when its report contradicts itself (facade_jxl_depth.zig).
+    depth: ?ValidationDepth = null,
     reported_finding_count: ?u64 = null,
     reported_warning_count: ?u64 = null,
     /// INFO-origin findings the leaf reported (libjxlz's observation_count),
@@ -271,6 +275,37 @@ pub fn validateJp2(
 // The alias itself has to branch: naming `libjxlz.validation.Options` in a
 // signature forces analysis of libjxlz, which is what reaches Brotli. The
 // stand-in keeps the call shape identical so consumers compile either way.
+/// How far a leaf's validation got (libjxlz's achieved-depth report).
+pub const DepthTier = enum {
+    /// Stopped before the headers: invalid argument, input limit, invalid
+    /// signature, missing or corrupt headers.
+    none,
+    /// Headers and container parsed, but not every frame decoded or bounded.
+    headers,
+    /// Stopped before the last frame decoded, but every remaining frame's
+    /// header, TOC and extent was checked without decoding pixel data.
+    bounds,
+    /// Every frame decoded: exactly when `decode_complete`.
+    decoded,
+};
+
+/// libjxlz's enum of parts a file contains that it carries without
+/// checking, re-exported so consumers switch on it exhaustively: a part
+/// added at a libjxlz repin then fails their compile. The disabled build
+/// reports no depth.
+pub const JxlUncheckedPart = if (with_jxl)
+    libjxlz.ffi.decode.JxlValidationUnchecked
+else
+    enum(u6) { JXL_VALIDATION_UNCHECKED_NONE = 0 };
+
+pub const ValidationDepth = struct {
+    tier: DepthTier,
+    /// Parts present but not checked. From `headers` up the container was
+    /// parsed completely, so a part not listed is absent from the file; at
+    /// `none` an absent part proves nothing.
+    unchecked: std.EnumSet(JxlUncheckedPart),
+};
+
 pub const JxlOptions = if (with_jxl) libjxlz.validation.Options else struct {
     host_byte_offset: u64 = 0,
     // Callers set these even when the validator is compiled out. The disabled

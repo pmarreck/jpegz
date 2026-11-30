@@ -8,6 +8,7 @@ test {
     _ = @import("facade_validation_jp2_sof3.zig");
     _ = @import("facade_validation_jfif_classic.zig");
     _ = @import("facade_validation_jxl_mapping.zig");
+    _ = @import("facade_validation_jxl_depth.zig");
     _ = @import("facade_validation_identity_decode.zig");
 }
 
