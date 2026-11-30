@@ -27,8 +27,8 @@
         },
         .libjxlz = .{
             // Private: Nix seeds this package from its locked SSH input.
-            .url = "https://github.com/pmarreck/libjxlz/archive/c33ee99cc46bde9b9a692a670a3e2fb0a42d38f7.tar.gz",
-            .hash = "libjxlz-0.1.0-H-8wm-NongGSsDVS3DlHPbst2lALqpj5nheZp6zvUrgG",
+            .url = "https://github.com/pmarreck/libjxlz/archive/826b07f16f261e5661195e1cf337ae3af12f545a.tar.gz",
+            .hash = "libjxlz-0.1.0-H-8wm_GZngHwmBcGqjLoqtT-yk-BmEBYJR6hEGCNFbGW",
         },
     },
 }

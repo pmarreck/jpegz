@@ -373,6 +373,29 @@ test "JPEG XL trailing header invalidity survives recovery and resource limits" 
     try std.testing.expectEqual(jpegz.FindingCode.jxl_resource_limit, limited.findings.items[1].code.?);
 }
 
+test "libjxlz's decoded-sample budget: a frame over it is a resource limit, indeterminate" {
+    // libjxlz 4e68dcd2: before a frame decodes, the samples it declares
+    // (each color and extra channel) plus those held for later frames must
+    // fit max_decoded_samples, by default 4 x the default max_pixels. A
+    // 9x7 RGB frame declares 189 samples: it fits a budget of 189 exactly,
+    // and a budget of 188 is RESOURCE_LIMIT, INDETERMINATE.
+    const allocator = std.testing.allocator;
+    const bytes = @embedFile("fixtures/jxl_lossless_9x7_rgb16.jxl");
+    var options = jpegz.jpegxl.default_options;
+    try std.testing.expectEqual(@as(u64, 1_073_741_824), options.max_decoded_samples);
+    try std.testing.expectEqual(@as(u64, 4 * 268_435_456), options.max_decoded_samples);
+    options.max_decoded_samples = 189;
+    var fits = try jpegz.jpegxl.validate(allocator, bytes, options);
+    defer fits.deinit(allocator);
+    try std.testing.expectEqual(jpegz.StrictVerdict.valid, fits.verdict);
+    options.max_decoded_samples = 188;
+    var limited = try jpegz.jpegxl.validate(allocator, bytes, options);
+    defer limited.deinit(allocator);
+    try std.testing.expectEqual(jpegz.StrictVerdict.indeterminate, limited.verdict);
+    try std.testing.expectEqual(@as(usize, 1), limited.findings.items.len);
+    try std.testing.expectEqual(jpegz.FindingCode.jxl_resource_limit, limited.findings.items[0].code.?);
+}
+
 // ── U2: family-wide container sniffing + one-call validation ──────────
 //
 // A sniffer is a FILTER, so these test it as a classifier over sets
